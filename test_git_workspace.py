@@ -13,6 +13,9 @@ import time
 import unittest
 from unittest import mock
 
+from pathlib import Path
+
+from meta_db import MetaDb
 from providers.base import RowKey
 from providers.git_workspace_provider import (
     Branch, GitWorkspaceProvider, PullRequest, derive_state, parse_github_remote,
@@ -133,7 +136,7 @@ class FixtureRepoTest(unittest.TestCase):
         cls.patcher = mock.patch.object(GitWorkspaceProvider, "_fetch_prs", return_value=prs)
         cls.patcher.start()
         # Connecting through a worktree finds the same root.
-        cls.p = GitWorkspaceProvider(f"worktrees://{wt}")
+        cls.p = GitWorkspaceProvider(f"worktrees://{wt}", "fixture", meta=MetaDb(Path(base)))
         cls.rows = {r[0]: r for r in cls.p.get_page("work", "table", {}, None, 500).rows}
         cls.views = {v: {r[0] for r in cls.p.get_page(v, "view", {}, None, 500).rows}
                      for v in cls.p.list_views()}
@@ -145,7 +148,8 @@ class FixtureRepoTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def col(self, branch, column):
-        names = ["branch", "worktree", "pr", "pr_state", "ahead", "behind", "dirty", "updated", "state"]
+        names = ["branch", "worktree", "pr", "pr_state", "ahead", "behind", "dirty", "updated", "state",
+                 "server", "server_status"]
         return self.rows[branch][names.index(column)]
 
     def test_root_and_base(self):
@@ -182,6 +186,7 @@ class FixtureRepoTest(unittest.TestCase):
         self.assertEqual(self.views["merged_cleanup"], {"merged-squash"})
         self.assertEqual(self.views["in_progress"],
                          {"feature/wt", "pushed-no-pr", "old-local", "remote-pr"})
+        self.assertEqual(self.views["running"], set())
 
     def test_row_keys_and_open(self):
         page = self.p.get_page("with_worktree", "view", {}, None, 500)

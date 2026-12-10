@@ -231,6 +231,17 @@ class Provider(ABC):
         when this particular row can't be opened."""
         return RowTarget("url", self.get_row_url(name, item_type, row_key))
 
+    def supports_dev_servers(self, name: str, item_type: str) -> bool:
+        """Whether rows of this item can run a dev server (dev_servers.py),
+        offered from the command palette. Cheap, no I/O. A precursor of
+        issue #25's hooks: today only GitWorkspaceProvider says yes."""
+        return False
+
+    def dev_server_target(self, name: str, item_type: str, row_key: RowKey):
+        """The dev_servers.Target (connection, worktree, branch) for this
+        row. Raises with a readable reason when the row has none."""
+        raise NotImplementedError
+
     def update_row_json(
         self, name: str, item_type: str, row_key: RowKey, new_json_text: str
     ) -> RowKey:
