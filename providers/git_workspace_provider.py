@@ -1,0 +1,490 @@
+"""Git workspace provider: a local repository's work in progress as one table,
+one row per branch, joining its worktree, its GitHub PR and a derived state.
+Issue #29, phase 1 (read-only). See CLAUDE.md for the architecture writeup.
+
+    ./dbman worktrees:///Users/ball/dev/hgf2 --name hgf2-work
+
+Answering "what's in flight here" otherwise takes `git worktree list`,
+`git for-each-ref` and `gh pr list` joined by hand. Like CsvProvider, the
+joined rows go into an in-memory SQLite database, so this is a
+SqlAlchemyProvider: filters, sort, `/` search, SQL mode and the saved views
+(plain SQL views over `work`) are all inherited.
+
+Freshness: the git half is local and fast, so every first-page load rescans
+it (paging forward reads the same snapshot). The PR half is the only network
+round trip, so it's cached for PR_CACHE_SECONDS; `r` drops that cache
+(Provider.reload). Without a GitHub remote or a token, the PR columns stay
+empty and nothing else changes.
+"""
+import os
+import re
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from sqlalchemy.pool import StaticPool
+
+from .base import Column, ColumnOption, RowKey, RowPage
+from .sqlalchemy_provider import SqlAlchemyProvider
+
+SCHEME = "worktrees://"
+WORK_TABLE = "work"
+PR_CACHE_SECONDS = 60
+STALE_DAYS = 30
+STALE_SUFFIX = " · stale"
+_PR_PAGE = 100
+_PR_LIMIT = 300  # most recently updated PRs considered, besides every open one
+
+# (name, SQLite type). `branch` is the key: one row per branch.
+_COLUMNS = [
+    ("branch", "TEXT PRIMARY KEY"),
+    ("worktree", "TEXT"),
+    ("pr", "TEXT"),
+    ("pr_state", "TEXT"),
+    ("ahead", "INTEGER"),
+    ("behind", "INTEGER"),
+    ("dirty", "INTEGER"),
+    ("updated", "TEXT"),
+    ("state", "TEXT"),
+]
+
+PR_STATE_OPTIONS = (
+    ColumnOption("draft", "gray"),
+    ColumnOption("open", "green"),
+    ColumnOption("merged", "purple"),
+    ColumnOption("closed", "red"),
+)
+
+# Base states in derivation order, with their colors (cell_render.OPTION_STYLES
+# names). Each also exists with the stale suffix; see _state_options.
+_STATE_COLORS = {
+    "merged": "dim",
+    "uncommitted": "orange",
+    "draft": "gray",
+    "in review": "green",
+    "closed": "red",
+    "no PR": "blue",
+    "local only": "default",
+    "no changes": "default",
+    "default branch": "default",
+}
+
+
+def _state_options() -> tuple:
+    opts = [ColumnOption(name, color) for name, color in _STATE_COLORS.items()]
+    for name, color in _STATE_COLORS.items():
+        if name in ("merged", "default branch"):
+            continue  # never suffixed, see derive_state
+        # The don't-delete-this warning outranks staleness.
+        opts.append(ColumnOption(name + STALE_SUFFIX, color if name == "uncommitted" else "dim_italic"))
+    return tuple(opts)
+
+
+STATE_OPTIONS = _state_options()
+
+# name -> (SQL body, description). "running" (has a dev server) arrives with
+# phase 2's dev_servers.
+_VIEWS = {
+    "in_progress": (
+        "SELECT * FROM work WHERE state NOT IN ('merged', 'default branch')",
+        "Everything not merged, minus the default branch",
+    ),
+    "with_worktree": (
+        "SELECT * FROM work WHERE worktree != ''",
+        "Branches checked out in a worktree",
+    ),
+    "merged_cleanup": (
+        "SELECT * FROM work WHERE pr_state = 'merged'",
+        "PR merged, but the branch (or its worktree) still exists: the cleanup list",
+    ),
+}
+
+
+@dataclass
+class Branch:
+    """One row's git facts, before the PR join."""
+    name: str
+    worktree: str = ""        # relative to the repo root; "" if none
+    worktree_path: Optional[str] = None
+    upstream: bool = False    # has a live upstream (not [gone])
+    remote_only: bool = False  # origin/<name> with no local branch
+    ahead: Optional[int] = None
+    behind: Optional[int] = None
+    dirty: Optional[int] = None
+    updated: Optional[int] = None  # committer date of the tip, unix seconds
+
+
+@dataclass
+class PullRequest:
+    number: int
+    state: str  # draft | open | merged | closed
+    url: str
+
+
+def derive_state(branch: Branch, pr: Optional[PullRequest], is_default: bool, now: float) -> str:
+    """First match wins. `merged` has to come from the PR, not git: a
+    squash-merged branch never looks merged to `git branch --merged`."""
+    if is_default:
+        return "default branch"
+    if pr and pr.state == "merged":
+        return "merged"
+    if branch.dirty:
+        state = "uncommitted"
+    elif pr and pr.state == "draft":
+        state = "draft"
+    elif pr and pr.state == "open":
+        state = "in review"
+    elif pr and pr.state == "closed":
+        state = "closed"
+    elif not branch.upstream and not branch.remote_only:
+        state = "local only"
+    elif branch.ahead:
+        state = "no PR"
+    else:
+        state = "no changes"
+    if branch.updated is not None and now - branch.updated > STALE_DAYS * 86400:
+        state += STALE_SUFFIX
+    return state
+
+
+def parse_github_remote(url: str) -> Optional[tuple]:
+    """(owner, repo) for a github.com remote in ssh or https form, else None."""
+    m = re.match(r"^(?:git@github\.com:|ssh://git@github\.com/|https?://(?:[^@/]+@)?github\.com/)"
+                 r"([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+def parse_worktrees(porcelain: str) -> list:
+    """`git worktree list --porcelain` -> [(path, branch or None)]."""
+    out = []
+    for block in porcelain.strip().split("\n\n"):
+        path, branch = None, None
+        for line in block.splitlines():
+            if line.startswith("worktree "):
+                path = line[len("worktree "):]
+            elif line.startswith("branch refs/heads/"):
+                branch = line[len("branch refs/heads/"):]
+        if path:
+            out.append((path, branch))
+    return out
+
+
+def pick_pr(prs: list) -> Optional[PullRequest]:
+    """A branch's PR when it has several (reopened under a new number, say):
+    an open one, else the most recently updated - `prs` is in that order."""
+    for pr in prs:
+        if pr.state in ("open", "draft"):
+            return pr
+    return prs[0] if prs else None
+
+
+def _pr_state(node) -> str:
+    if node.get("state") == "MERGED":
+        return "merged"
+    if node.get("state") == "CLOSED":
+        return "closed"
+    return "draft" if node.get("isDraft") else "open"
+
+
+_PR_FIELDS = "number headRefName state isDraft url isCrossRepository"
+_PR_QUERY = f"""
+query($o: String!, $n: String!, $after: String) {{
+  repository(owner: $o, name: $n) {{
+    open: pullRequests(states: OPEN, first: {_PR_PAGE}) {{ nodes {{ {_PR_FIELDS} }} }}
+    recent: pullRequests(first: {_PR_PAGE}, after: $after, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ {_PR_FIELDS} }}
+    }}
+  }}
+}}
+"""
+
+
+class GitWorkspaceProvider(SqlAlchemyProvider):
+
+    def __init__(self, db_url: str):
+        super().__init__(
+            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False},
+        )
+        self.db_url = db_url
+        path = os.path.abspath(os.path.expanduser(db_url[len(SCHEME):] or "."))
+        if not os.path.isdir(path):
+            raise ValueError(f"not a directory: {path}")
+        # Any worktree of the repo works: the main worktree (first in
+        # `git worktree list`) is the root everything is shown relative to.
+        try:
+            self._git(path, "rev-parse", "--git-common-dir")
+        except RuntimeError:
+            raise ValueError(f"not a git repository: {path}")
+        self.root = parse_worktrees(self._git(path, "worktree", "list", "--porcelain"))[0][0]
+        self.base = self._find_base()
+
+        remote = self._git_or_none("remote", "get-url", "origin")
+        self.github = parse_github_remote(remote) if remote else None
+        self._token = None  # resolved on first PR fetch
+        self.pr_error: Optional[str] = None
+        self._prs: dict = {}
+        self._prs_at: Optional[float] = None
+        self._pr_urls: dict = {}
+
+        self.capabilities = replace(
+            self.capabilities,
+            # Read-only in phase 1, and anything defined here would live only
+            # in memory and vanish on restart.
+            create_definition=False, create_table=False, delete_item=False,
+            truncate_column=False, diagram=False, lookup_plugin=False,
+            add_row=False, delete_row=False,
+            open_in_browser=True,  # space on a row opens its PR
+        )
+        cols = ", ".join(f'"{n}" {t}' for n, t in _COLUMNS)
+        self._execute(f"CREATE TABLE {WORK_TABLE} ({cols})")
+        for name, (body, _) in _VIEWS.items():
+            self._execute(f"CREATE VIEW {name} AS {body}")
+        self.refresh()
+
+    # ---- git ----
+
+    @staticmethod
+    def _git(cwd: str, *args) -> str:
+        try:
+            out = subprocess.run(
+                ["git", "-C", cwd, *args], capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"git {args[0]}: {e}")
+        if out.returncode != 0:
+            raise RuntimeError(f"git {args[0]}: {out.stderr.strip()}")
+        return out.stdout
+
+    def _git_or_none(self, *args) -> Optional[str]:
+        try:
+            return self._git(self.root, *args).strip()
+        except RuntimeError:
+            return None
+
+    def _find_base(self) -> Optional[str]:
+        """What ahead/behind count against: origin's HEAD, else the usual
+        names, remote before local."""
+        head = self._git_or_none("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+        candidates = [head] if head else []
+        candidates += ["origin/main", "origin/master", "main", "master"]
+        for ref in candidates:
+            if self._git_or_none("rev-parse", "--verify", "--quiet", ref) is not None:
+                return ref
+        return None
+
+    @property
+    def default_branch(self) -> Optional[str]:
+        return self.base.split("/", 1)[1] if self.base and self.base.startswith("origin/") else self.base
+
+    def scan_branches(self, open_pr_branches=()) -> list:
+        """Every local branch, plus origin branches with an open PR and no
+        local checkout."""
+        local = {}
+        fmt = "%(refname:lstrip=2)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:unix)"
+        for line in self._git(self.root, "for-each-ref", f"--format={fmt}", "refs/heads").splitlines():
+            name, upstream, track, date = line.split("\t")
+            local[name] = Branch(
+                name=name, upstream=bool(upstream) and track != "[gone]",
+                updated=int(date) if date else None,
+            )
+        remote = {}
+        fmt = "%(refname:lstrip=3)\t%(committerdate:unix)"
+        for line in self._git(self.root, "for-each-ref", f"--format={fmt}", "refs/remotes/origin").splitlines():
+            name, date = line.split("\t")
+            if name != "HEAD" and name not in local and name in open_pr_branches:
+                remote[name] = Branch(name=name, remote_only=True, updated=int(date) if date else None)
+
+        root = Path(self.root)
+        for path, branch in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain")):
+            if branch in local:
+                try:
+                    rel = os.path.relpath(path, root)
+                except ValueError:
+                    rel = path
+                local[branch].worktree = rel
+                local[branch].worktree_path = path
+
+        branches = list(local.values()) + list(remote.values())
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(self._fill_counts, branches))
+        return branches
+
+    def _fill_counts(self, b: Branch) -> None:
+        ref = f"refs/remotes/origin/{b.name}" if b.remote_only else f"refs/heads/{b.name}"
+        if self.base:
+            try:
+                behind, ahead = self._git(
+                    self.root, "rev-list", "--left-right", "--count", f"{self.base}...{ref}",
+                ).split()
+                b.ahead, b.behind = int(ahead), int(behind)
+            except (RuntimeError, ValueError):
+                pass
+        if b.worktree_path and os.path.isdir(b.worktree_path):
+            try:
+                status = self._git(b.worktree_path, "status", "--porcelain")
+                b.dirty = len(status.splitlines())
+            except RuntimeError:
+                pass
+
+    # ---- GitHub ----
+
+    def _fetch_prs(self) -> dict:
+        """headRefName -> [PullRequest], open ones and the most recently
+        updated, newest first. Cached; a failed fetch keeps the last data
+        and records why in pr_error (shown in the definition pane)."""
+        if not self.github:
+            return {}
+        if self._prs_at is not None and time.time() - self._prs_at < PR_CACHE_SECONDS:
+            return self._prs
+        self._prs_at = time.time()  # also after a failure: don't retry every load
+        try:
+            import requests  # lazy, as for the other HTTP providers
+            from .github_provider import _resolve_token
+            if self._token is None:
+                self._token = _resolve_token(None)
+            owner, repo = self.github
+            nodes, after, seen = [], None, 0
+            while True:
+                resp = requests.post(
+                    "https://api.github.com/graphql",
+                    json={"query": _PR_QUERY, "variables": {"o": owner, "n": repo, "after": after}},
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                if body.get("errors"):
+                    raise RuntimeError("; ".join(e.get("message", "?") for e in body["errors"]))
+                repo_data = body["data"]["repository"]
+                if repo_data is None:
+                    raise RuntimeError(f"{owner}/{repo} not found, or the token can't see it")
+                if after is None:
+                    nodes += repo_data["open"]["nodes"]
+                recent = repo_data["recent"]
+                nodes += recent["nodes"]
+                seen += len(recent["nodes"])
+                if not recent["pageInfo"]["hasNextPage"] or seen >= _PR_LIMIT:
+                    break
+                after = recent["pageInfo"]["endCursor"]
+        except Exception as e:  # network, auth, no token: PR columns just stay as they were
+            self.pr_error = str(e)
+            return self._prs
+        prs: dict = {}
+        numbers = set()
+        for node in nodes:
+            # A fork's branch of the same name isn't this repo's branch.
+            if not node or node.get("isCrossRepository") or node["number"] in numbers:
+                continue
+            numbers.add(node["number"])
+            prs.setdefault(node["headRefName"], []).append(
+                PullRequest(node["number"], _pr_state(node), node["url"]))
+        # `open` came first in `nodes`; pick_pr wants newest-first among the
+        # rest, which `recent` already is.
+        self._prs, self.pr_error = prs, None
+        return prs
+
+    # ---- the table ----
+
+    def reload(self) -> None:
+        self._prs_at = None
+
+    def refresh(self) -> None:
+        prs = self._fetch_prs()
+        open_branches = {name for name, items in prs.items() if any(p.state in ("open", "draft") for p in items)}
+        branches = self.scan_branches(open_branches)
+        now = time.time()
+        default = self.default_branch
+        rows, urls = [], {}
+        for b in branches:
+            pr = pick_pr(prs.get(b.name, []))
+            if pr:
+                urls[b.name] = pr.url
+            updated = (datetime.fromtimestamp(b.updated).strftime("%Y-%m-%d %H:%M")
+                       if b.updated is not None else "")
+            rows.append((
+                b.name, b.worktree, f"#{pr.number}" if pr else "", pr.state if pr else "",
+                b.ahead, b.behind, b.dirty, updated,
+                derive_state(b, pr, b.name == default and not b.remote_only, now),
+            ))
+        rows.sort(key=lambda r: r[7], reverse=True)  # newest activity first
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql(f"DELETE FROM {WORK_TABLE}")
+            if rows:
+                marks = ", ".join("?" for _ in _COLUMNS)
+                conn.exec_driver_sql(f"INSERT INTO {WORK_TABLE} VALUES ({marks})", rows)
+        self._pr_urls = urls
+
+    def _execute(self, sql: str) -> None:
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql(sql)
+
+    # ---- Provider interface ----
+
+    def list_tables(self) -> list:
+        return [WORK_TABLE]
+
+    def list_views(self) -> list:
+        return list(_VIEWS)
+
+    def is_editable(self, item_type: str) -> bool:
+        return False
+
+    def is_filterable(self, item_type: str) -> bool:
+        return item_type in ("table", "view")
+
+    def is_sortable(self, item_type: str) -> bool:
+        return item_type in ("table", "view")
+
+    def _decorate(self, columns: list) -> list:
+        out = []
+        for c in columns:
+            options = {"pr_state": PR_STATE_OPTIONS, "state": STATE_OPTIONS}.get(c.name, ())
+            out.append(replace(c, read_only=True, options=options, primary_key=c.name == "branch"))
+        return out
+
+    def get_schema(self, name, item_type) -> list:
+        return self._decorate(super().get_schema(name, item_type))
+
+    def get_page(self, name, item_type, filters, cursor, page_size, sort=None) -> RowPage:
+        if cursor is None:
+            self.refresh()  # a fresh load rescans; paging reads the snapshot
+        page = super().get_page(name, item_type, filters, cursor, page_size, sort)
+        page.columns = self._decorate(page.columns)
+        # The branch is the row's identity in every table and view (views
+        # have no rowid to key on anyway).
+        i = [c.name for c in page.columns].index("branch")
+        page.row_keys = [RowKey(row[i]) for row in page.rows]
+        return page
+
+    def get_definition(self, name, item_type) -> str:
+        lines = [f"-- git work in progress: {self.root}",
+                 f"-- ahead/behind against: {self.base or '(no main branch found)'}"]
+        if not self.github:
+            lines.append("-- PRs: none (origin isn't a GitHub remote)")
+        elif self.pr_error:
+            lines.append(f"-- PRs: {self.github[0]}/{self.github[1]}, last fetch failed: {self.pr_error}")
+        else:
+            lines.append(f"-- PRs: {self.github[0]}/{self.github[1]}, cached {PR_CACHE_SECONDS}s (r refetches)")
+        if name in _VIEWS:
+            lines.append(f"-- {_VIEWS[name][1]}")
+        return "\n".join(lines) + "\n\n" + super().get_definition(name, item_type)
+
+    def can_open_row(self, name, item_type) -> bool:
+        return True
+
+    def get_row_url(self, name, item_type, row_key: RowKey) -> str:
+        url = self._pr_urls.get(row_key.value)
+        if not url:
+            raise ValueError(f"{row_key.value} has no PR")
+        return url
+
+    def update_cell(self, *args, **kwargs):
+        raise ValueError("The git workspace table is read-only")
+
+    def delete_item(self, name, item_type) -> None:
+        raise NotImplementedError("The git workspace table is read-only")
