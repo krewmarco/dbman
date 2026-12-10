@@ -7,6 +7,7 @@ import math
 import random
 import csv
 import json
+from functools import partial
 import shutil
 import subprocess
 from sqlalchemy import text
@@ -2952,6 +2953,51 @@ class DbMan(App):
                 "Spot-check a random N or N% of the rows the current filters match",
                 self.action_sample_rows,
             )
+        if screen is self.screen_stack[0] and self._can_run_row_action():
+            if self.provider.supports_dev_servers(self.current_item, self.current_type):
+                for title, help_text, action in (
+                    ("start dev server", "Run the cursor row's worktree on a free port", table_actions.start_dev_server),
+                    ("stop dev server", "Stop the cursor row's dev server (its whole process group)", table_actions.stop_dev_server),
+                    ("show server log", "The last lines of the cursor row's dev server log", table_actions.show_server_log),
+                ):
+                    yield SystemCommand(f"dbman: {title}", help_text, partial(self._run_table_action, action))
+            if hasattr(self.provider, "pr_url"):
+                yield SystemCommand(
+                    "dbman: open PR", "Open the cursor row's pull request in the browser",
+                    partial(self._run_table_action, table_actions.open_pr),
+                )
+
+    def _can_run_row_action(self):
+        return (
+            self.mode in ("view", "form") and self.current_item
+            and self.current_type in ("table", "view")
+        )
+
+    def _run_table_action(self, action):
+        """Run a row action from the palette. Not exclusive, unlike
+        sampling: a dev server can take a minute to come up, and starting a
+        second one meanwhile shouldn't cancel the first's wait."""
+        ctx = table_actions.TableContext(self)
+        self.run_worker(action(ctx), group="row-action")
+
+    def cursor_row_key(self):
+        """The provider RowKey under the grid's cursor - the record in Form
+        mode too, since the form is the grid's cursor row. Read from the
+        main screen, so it works while the command palette is still up."""
+        try:
+            table = self.screen_stack[0].query_one("#data-table", DataTable)
+        except Exception:
+            return None
+        if not table.row_count:
+            return None
+        row_id = list(table.rows.values())[table.cursor_coordinate.row].key.value
+        return self.row_keys.get(row_id)
+
+    def show_text(self, title, text):
+        """A read-only page of text (a server log), scrolled to the end."""
+        screen = CellViewerScreen(title, text, editable=False)
+        self.push_screen(screen)
+        self.call_after_refresh(lambda: screen.query_one("#cell-viewer-scroll").scroll_end(animate=False))
 
     def action_sample_rows(self):
         if not self._can_sample():

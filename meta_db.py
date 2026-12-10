@@ -26,10 +26,10 @@ DB_FILENAME = "dbman.sqlite"
 LEGACY_WORKSPACE = "dbman.json"
 LEGACY_SETTINGS_DIR = ".dbman"
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 CONFIG_TABLES = (
     "connections", "sessions", "item_settings", "column_settings", "workspace", "csv_directories",
-    "computed_columns",
+    "computed_columns", "dev_server_settings", "dev_servers",
 )
 
 # The whole schema, and the one place it lives. Browsing dbman.sqlite shows
@@ -132,6 +132,37 @@ CREATE TABLE IF NOT EXISTS computed_columns (
     expression TEXT,
     UNIQUE (connection, item, column_name)
 );
+-- How a connection's dev servers are run (v7, see dev_servers.py). An
+-- empty serve_command turns them off; "{port}" in it is the picked port
+-- (also passed as $PORT). exclude_ports is a comma-separated list.
+CREATE TABLE IF NOT EXISTS dev_server_settings (
+    connection TEXT PRIMARY KEY
+        REFERENCES connections (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    serve_command TEXT,
+    install_command TEXT,
+    port_base INTEGER DEFAULT 5174,
+    exclude_ports TEXT DEFAULT '5173',
+    open_path TEXT,
+    ready_timeout INTEGER DEFAULT 60
+);
+-- Every dev server dbman started, one per worktree (v7). Maintained by
+-- dev_servers.py, so read-only when browsed. Deleting a connection keeps
+-- its rows (SET NULL): forgetting a server that's still running would
+-- leave a process nobody can see.
+CREATE TABLE IF NOT EXISTS dev_servers (
+    worktree_path TEXT PRIMARY KEY,
+    connection TEXT
+        REFERENCES connections (name) ON DELETE SET NULL ON UPDATE CASCADE,
+    branch TEXT,
+    port INTEGER,
+    pid INTEGER,
+    pgid INTEGER,
+    url TEXT,
+    command TEXT,
+    log_path TEXT,
+    started_at TEXT,
+    status TEXT
+);
 """
 # Orphaned settings exist in the wild (a `.dbman/<uuid>.json` written before
 # --name existed, or a connection since removed). Rather than drop them to
@@ -232,6 +263,9 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
             version = 5
         if version == 5:
             _upgrade_v5(conn)
+            version = 6
+        if version == 6:
+            _upgrade_v6(conn)
         if _missing_tables(conn):
             _restore_tables(conn)
     conn.execute("PRAGMA foreign_keys = ON")
@@ -386,6 +420,14 @@ def _upgrade_v5(conn: sqlite3.Connection) -> None:
                 " WHERE expression LIKE '%:%' AND expression NOT LIKE '%(%'"
             )
         conn.execute("PRAGMA user_version = 6")
+
+
+def _upgrade_v6(conn: sqlite3.Connection) -> None:
+    """v7 adds dev_server_settings and dev_servers, the same way v4 added
+    csv_directories."""
+    with _transaction(conn):
+        _execute_ddl(conn, CHILD_DDL)
+        conn.execute("PRAGMA user_version = 7")
 
 
 def migrate_legacy(base_dir: Path) -> bool:

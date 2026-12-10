@@ -11,7 +11,8 @@ def create_provider(db_url: str, name: str = None) -> Provider:
 
     `name` is the saved connection name, for a provider whose state is keyed
     by it in dbman.sqlite rather than carried in the url (CsvProvider's
-    directory list); everything else ignores it.
+    directory list, GitWorkspaceProvider's dev server settings); everything
+    else ignores it.
 
     To add a new provider: implement Provider (providers/base.py), set its
     capabilities honestly, and add one elif branch here.
@@ -30,7 +31,7 @@ def create_provider(db_url: str, name: str = None) -> Provider:
 
     if db_url.startswith("worktrees://"):
         from .git_workspace_provider import GitWorkspaceProvider
-        return GitWorkspaceProvider(db_url)
+        return GitWorkspaceProvider(db_url, name)
 
     if db_url.startswith("csv://"):
         from .csv_provider import CsvProvider

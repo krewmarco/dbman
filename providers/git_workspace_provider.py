@@ -10,6 +10,11 @@ joined rows go into an in-memory SQLite database, so this is a
 SqlAlchemyProvider: filters, sort, `/` search, SQL mode and the saved views
 (plain SQL views over `work`) are all inherited.
 
+Dev servers (phase 2): `server`/`server_status` join dev_servers.py's
+registry on the worktree path, reconciled on every refresh, and `space`
+opens a running server before the PR. Starting/stopping is
+table_actions.py's, through dev_server_target().
+
 Freshness: the git half is local and fast, so every first-page load rescans
 it (paging forward reads the same snapshot). The PR half is the only network
 round trip, so it's cached for PR_CACHE_SECONDS; `r` drops that cache
@@ -27,6 +32,8 @@ from pathlib import Path
 from typing import Optional
 
 from sqlalchemy.pool import StaticPool
+
+import dev_servers
 
 from .base import Column, ColumnOption, RowKey, RowPage
 from .sqlalchemy_provider import SqlAlchemyProvider
@@ -50,7 +57,17 @@ _COLUMNS = [
     ("dirty", "INTEGER"),
     ("updated", "TEXT"),
     ("state", "TEXT"),
+    ("server", "TEXT"),
+    ("server_status", "TEXT"),
 ]
+
+SERVER_STATUS_OPTIONS = (
+    ColumnOption(dev_servers.INSTALLING, "yellow"),
+    ColumnOption(dev_servers.STARTING, "yellow"),
+    ColumnOption(dev_servers.RUNNING, "green"),
+    ColumnOption("exited", "red"),
+    ColumnOption("timed out", "red"),
+)
 
 PR_STATE_OPTIONS = (
     ColumnOption("draft", "gray"),
@@ -86,8 +103,7 @@ def _state_options() -> tuple:
 
 STATE_OPTIONS = _state_options()
 
-# name -> (SQL body, description). "running" (has a dev server) arrives with
-# phase 2's dev_servers.
+# name -> (SQL body, description).
 _VIEWS = {
     "in_progress": (
         "SELECT * FROM work WHERE state NOT IN ('merged', 'default branch')",
@@ -100,6 +116,10 @@ _VIEWS = {
     "merged_cleanup": (
         "SELECT * FROM work WHERE pr_state = 'merged'",
         "PR merged, but the branch (or its worktree) still exists: the cleanup list",
+    ),
+    "running": (
+        "SELECT * FROM work WHERE server_status IN ('installing', 'starting', 'running')",
+        "Branches with a dev server up or on its way",
     ),
 }
 
@@ -206,7 +226,7 @@ query($o: String!, $n: String!, $after: String) {{
 
 class GitWorkspaceProvider(SqlAlchemyProvider):
 
-    def __init__(self, db_url: str):
+    def __init__(self, db_url: str, name: Optional[str] = None, meta=None):
         super().__init__(
             "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False},
         )
@@ -222,6 +242,14 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             raise ValueError(f"not a git repository: {path}")
         self.root = parse_worktrees(self._git(path, "worktree", "list", "--porcelain"))[0][0]
         self.base = self._find_base()
+        # Dev server settings and the registry are keyed by the saved
+        # connection name, like CsvProvider's directory list.
+        self.connection_name = name or Path(self.root).name
+        self.dev_servers = dev_servers.DevServers(meta)
+        try:
+            self.dev_servers.ensure_settings(self.connection_name, self.root)
+        except Exception:
+            pass  # an unwritable dbman.sqlite costs the server actions, not the table
 
         remote = self._git_or_none("remote", "get-url", "origin")
         self.github = parse_github_remote(remote) if remote else None
@@ -230,6 +258,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         self._prs: dict = {}
         self._prs_at: Optional[float] = None
         self._pr_urls: dict = {}
+        self._worktrees: dict = {}  # branch -> absolute worktree path
+        self._servers: dict = {}    # branch -> dev_servers.Server
 
         self.capabilities = replace(
             self.capabilities,
@@ -238,7 +268,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             create_definition=False, create_table=False, delete_item=False,
             truncate_column=False, diagram=False, lookup_plugin=False,
             add_row=False, delete_row=False,
-            open_in_browser=True,  # space on a row opens its PR
+            open_in_browser=True,  # space on a row opens its server, else its PR
         )
         cols = ", ".join(f'"{n}" {t}' for n, t in _COLUMNS)
         self._execute(f"CREATE TABLE {WORK_TABLE} ({cols})")
@@ -397,10 +427,19 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         prs = self._fetch_prs()
         open_branches = {name for name, items in prs.items() if any(p.state in ("open", "draft") for p in items)}
         branches = self.scan_branches(open_branches)
+        try:
+            servers = {s.worktree_path: s for s in self.dev_servers.reconcile()}
+        except Exception:
+            servers = {}
         now = time.time()
         default = self.default_branch
-        rows, urls = [], {}
+        rows, urls, worktrees, by_branch = [], {}, {}, {}
         for b in branches:
+            server = servers.get(b.worktree_path) if b.worktree_path else None
+            if b.worktree_path:
+                worktrees[b.name] = b.worktree_path
+            if server:
+                by_branch[b.name] = server
             pr = pick_pr(prs.get(b.name, []))
             if pr:
                 urls[b.name] = pr.url
@@ -410,6 +449,9 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 b.name, b.worktree, f"#{pr.number}" if pr else "", pr.state if pr else "",
                 b.ahead, b.behind, b.dirty, updated,
                 derive_state(b, pr, b.name == default and not b.remote_only, now),
+                # The url only while it answers: a dead link is worse than none.
+                server.url if server and server.status == dev_servers.RUNNING else "",
+                server.status if server else "",
             ))
         rows.sort(key=lambda r: r[7], reverse=True)  # newest activity first
         with self.engine.begin() as conn:
@@ -418,6 +460,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 marks = ", ".join("?" for _ in _COLUMNS)
                 conn.exec_driver_sql(f"INSERT INTO {WORK_TABLE} VALUES ({marks})", rows)
         self._pr_urls = urls
+        self._worktrees = worktrees
+        self._servers = by_branch
 
     def _execute(self, sql: str) -> None:
         with self.engine.begin() as conn:
@@ -443,7 +487,10 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
     def _decorate(self, columns: list) -> list:
         out = []
         for c in columns:
-            options = {"pr_state": PR_STATE_OPTIONS, "state": STATE_OPTIONS}.get(c.name, ())
+            options = {
+                "pr_state": PR_STATE_OPTIONS, "state": STATE_OPTIONS,
+                "server_status": SERVER_STATUS_OPTIONS,
+            }.get(c.name, ())
             out.append(replace(c, read_only=True, options=options, primary_key=c.name == "branch"))
         return out
 
@@ -478,10 +525,29 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         return True
 
     def get_row_url(self, name, item_type, row_key: RowKey) -> str:
-        url = self._pr_urls.get(row_key.value)
+        """The running dev server (plus open_path), else the PR."""
+        server = self._servers.get(row_key.value)
+        if server and server.status == dev_servers.RUNNING and server.url:
+            return server.url + self.dev_servers.settings(self.connection_name).open_path
+        url = self.pr_url(row_key.value)
         if not url:
-            raise ValueError(f"{row_key.value} has no PR")
+            raise ValueError(f"{row_key.value} has no running server and no PR")
         return url
+
+    def pr_url(self, branch: str) -> Optional[str]:
+        return self._pr_urls.get(branch)
+
+    # ---- dev servers (dev_servers.py does the work) ----
+
+    def supports_dev_servers(self, name, item_type) -> bool:
+        return True
+
+    def dev_server_target(self, name, item_type, row_key: RowKey) -> dev_servers.Target:
+        branch = row_key.value
+        path = self._worktrees.get(branch)
+        if not path:
+            raise ValueError(f"{branch} has no worktree to serve from")
+        return dev_servers.Target(self.connection_name, path, branch)
 
     def update_cell(self, *args, **kwargs):
         raise ValueError("The git workspace table is read-only")
