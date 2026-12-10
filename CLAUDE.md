@@ -13,6 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ./dbman couchdb://user:pass@host:5984/dbname     # CouchDB, one database per invocation
 ./dbman notion://<integration-token>@notion.so/<page-id>  # Notion, one page's child databases per invocation
 ./dbman github://github.com/<owner>/<repo>       # GitHub, one repo's PRs and issues (read-only); token from URL, $GITHUB_TOKEN, or `gh auth token`
+./dbman worktrees:///path/to/repo --name work      # a git repo's branches × worktrees × PRs (read-only)
 ./dbman csv:///path/to/dir --name data            # CSV files as tables; add more directories by browsing dbman.sqlite's csv_directories
 ./dbman                                          # bare: reconnect to the last-used connection saved in ./dbman.sqlite
 ./dbman <saved-connection-name>                  # reconnect to a specific saved connection by name
@@ -23,7 +24,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Every successful connect auto-saves into `./dbman.sqlite` (see "Config database" and "Workspace" below; an older `dbman.json`/`.dbman/` is imported on first run and renamed `.bak`), so once you've run `./dbman garden.sqlite` once from a project directory, a bare `./dbman` from that same directory reconnects to it and restores where you left off.
 
-Connection string dispatch happens in `providers/__init__.py:create_provider()`: a `couchdb://`/`couchdbs://` URL selects `CouchDBProvider`, a `notion://` URL selects `NotionProvider`, a `github://` URL selects `GitHubProvider`, a `csv://` URL selects `CsvProvider` (the only provider that also receives the saved connection name, `create_provider(db_url, name)`, since its directory list is keyed by it); anything else that doesn't already start with `sqlite://`, `postgresql://`, or `mysql://` is treated as a filesystem path and turned into a `sqlite:///<abspath>` URL, then handed to `SqlAlchemyProvider` — unless that file is dbman's own config database (`meta_db.is_config_db`: named `dbman.sqlite` *and* containing a config table), which gets `DbmanMetaProvider` instead (see "Config database" below).
+Connection string dispatch happens in `providers/__init__.py:create_provider()`: a `couchdb://`/`couchdbs://` URL selects `CouchDBProvider`, a `notion://` URL selects `NotionProvider`, a `github://` URL selects `GitHubProvider`, a `worktrees://` URL selects `GitWorkspaceProvider`, a `csv://` URL selects `CsvProvider` (the only provider that also receives the saved connection name, `create_provider(db_url, name)`, since its directory list is keyed by it); anything else that doesn't already start with `sqlite://`, `postgresql://`, or `mysql://` is treated as a filesystem path and turned into a `sqlite:///<abspath>` URL, then handed to `SqlAlchemyProvider` — unless that file is dbman's own config database (`meta_db.is_config_db`: named `dbman.sqlite` *and* containing a config table), which gets `DbmanMetaProvider` instead (see "Config database" below).
 
 Dependencies (`requirements.txt`): `textual`, `sqlalchemy`, `requests`. Install into the venv with `venv/bin/pip install -r requirements.txt`. `requests` is only imported lazily inside `providers/couchdb_provider.py` and `providers/notion_provider.py` (each only imported when its URL scheme is used), so a SQL-only environment never needs it at import time.
 
@@ -31,7 +32,9 @@ Dependencies (`requirements.txt`): `textual`, `sqlalchemy`, `requests`. Install 
 
 There is no test runner configured (pytest is not installed in `venv`). `test_layout.py`, `test_lines.py`, and `test_ortho.py` are standalone algorithm prototypes (force-directed graph layout, Bresenham line drawing, orthogonal line routing) with no assertions — they just `print()` output for manual inspection. Run them individually with `venv/bin/python3 test_layout.py` etc. when iterating on diagram-rendering math in isolation before porting the logic into `DiagramView` in `dbman.py`.
 
-There's also no automated coverage of the app itself — verify changes by actually running `./dbman` against `garden.sqlite` (and, for provider-layer changes, against a local CouchDB — see "Testing the CouchDB provider" below — or a real Notion page — see "Testing the Notion provider" below).
+`test_git_workspace.py` is the one real test module (stdlib `unittest`, no pytest needed): `venv/bin/python3 -m unittest test_git_workspace`. It builds a fixture repo in a temp dir and fakes the PR fetch, so it needs no network.
+
+There's also no automated coverage of the rest of the app — verify changes by actually running `./dbman` against `garden.sqlite` (and, for provider-layer changes, against a local CouchDB — see "Testing the CouchDB provider" below — or a real Notion page — see "Testing the Notion provider" below).
 
 ## Architecture
 
@@ -87,6 +90,14 @@ There's also no automated coverage of the app itself — verify changes by actua
 - **Read-only, honestly**: every column is `read_only`, every write capability is off, and `is_filterable` is `False` and `sort_column` is off (v1 has no column-filter -> search-qualifier translation yet). `open_in_browser` is on: the `RowKey` value *is* the PR/issue's `html` url, and `e` in row mode opens it - the way to read a full description, since the `body` column is flattened to one line and truncated (`_BODY_LIMIT`) like any other cell.
 - `stale_*` views compute their `updated:<date` cutoff at query time (`{stale}` placeholder in `_search_string`).
 - Testing: `./dbman github://github.com/krewmarco/dbman` and cross-check row counts against `gh pr list --state all` / `gh issue list --label bug`. Planned next: filter/sort translation to search qualifiers, an in-terminal body viewer.
+
+### `GitWorkspaceProvider` (a git repo's work in progress, read-only) — issue #29 phase 1
+
+- **Concept mapping**: `worktrees:///path/to/repo` (any worktree of the repo works; the main worktree, first in `git worktree list`, is the root). One table, `work`: one row per local branch, plus origin branches with an *open* PR and no local branch. Columns `branch` (key, and the `RowKey` in every table and view), `worktree` (relative to the root, `.` for the main checkout), `pr`, `pr_state` (enum column), `ahead`/`behind` (vs `origin/HEAD`, else `origin/main`/`master`), `dirty` (`git status --porcelain` lines, worktree rows only), `updated` (tip committer date), `state` (derived).
+- **Derived `state`** (`derive_state`, first match wins): `default branch`, `merged` (from the PR, never git — squash merges look unmerged to git), `uncommitted`, `draft`/`in review`/`closed` (PR), `local only` (no live upstream), `no PR` (pushed, ahead), `no changes`; anything but the first two gets ` · stale` when the tip is older than 30 days. Every combination is a `Column.options` entry, so the column is colored and picker-filtered; `dim`/`dim_italic` were added to `cell_render.OPTION_STYLES` for it.
+- **Like `CsvProvider`, an in-memory SQLite `SqlAlchemyProvider`**: rows are written into `work`, and the saved views (`in_progress`, `with_worktree`, `merged_cleanup`) are plain SQL views over it, so filters, sort, search and SQL mode are inherited. Every `get_page` with `cursor=None` rescans git (local, ~0.1s); paging forward reads the snapshot.
+- **PRs** come from one GraphQL request (`repository.pullRequests`: every open PR plus the 300 most recently updated), matched on `headRefName`, fork PRs ignored; an open PR wins over older ones on the same branch. Token resolution is `GitHubProvider`'s (`$GITHUB_TOKEN`/`$GH_TOKEN`/`gh auth token`). Cached `PR_CACHE_SECONDS` (60); `r` drops the cache via the new `Provider.reload()` hook (focus-in reloads don't). No GitHub `origin` or no token: PR columns stay empty, and a failed fetch keeps the last data; the definition pane says which.
+- **Read-only**: every write capability off, `update_cell` refuses. `space` (row mode) opens the row's PR (`open_in_browser`). Dev servers (`server` columns, `running` view, `dev_servers` table), worktree lifecycle and auto-refresh are #29's later phases.
 
 ### `CsvProvider` (directories of `.csv` files, editable)
 
