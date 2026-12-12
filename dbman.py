@@ -2,7 +2,6 @@
 import argparse
 import sys
 import traceback
-import webbrowser
 import math
 import random
 import csv
@@ -38,6 +37,7 @@ from workspace import WorkspaceStore, ConnectionSession
 import computed
 import table_model
 import table_actions
+import browser
 from form_view import FieldEditor, FormField, FormView
 
 __version__ = "0.2.0"
@@ -577,7 +577,11 @@ class CellViewerScreen(ModalScreen):
         if not _is_url(self.value):
             self.notify("Nothing to open - this cell isn't a URL", severity="warning")
             return
-        webbrowser.open(self.value.strip())
+        try:
+            browser.open_url(self.value.strip())
+        except Exception as e:
+            self.notify(f"Could not open in browser: {e}", severity="error")
+            return
         self.notify("Opened in browser")
 
     def _scroll(self, method):
@@ -3332,7 +3336,7 @@ class DbMan(App):
             return
         try:
             url = self.provider.get_row_url(self.current_item, self.current_type, row_key)
-            webbrowser.open(url)
+            browser.open_url(url)
             self.notify("Opened in browser")
         except Exception as e:
             self.notify(f"Could not open in browser: {e}", severity="error")
@@ -3364,7 +3368,11 @@ class DbMan(App):
             self.notify(f"Cannot open this row: {e}", severity="error")
             return
         if target.kind == "url":
-            webbrowser.open(target.value)
+            try:
+                browser.open_url(target.value)
+            except Exception as e:
+                self.notify(f"Could not open in browser: {e}", severity="error")
+                return
             self.notify("Opened in browser")
         elif target.kind == "connection":
             if self.workspace is None:
@@ -3855,7 +3863,11 @@ class DbMan(App):
 
     def form_open(self, field):
         if _is_url(field.value):
-            webbrowser.open(field.value.strip())
+            try:
+                browser.open_url(field.value.strip())
+            except Exception as e:
+                self.notify(f"Could not open in browser: {e}", severity="error")
+                return
             self.notify("Opened in browser")
         elif self._form_row_opens():
             self._open_row_key(self.row_keys.get(self._form_row_id()))

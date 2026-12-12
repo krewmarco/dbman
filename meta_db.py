@@ -26,7 +26,7 @@ DB_FILENAME = "dbman.sqlite"
 LEGACY_WORKSPACE = "dbman.json"
 LEGACY_SETTINGS_DIR = ".dbman"
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 CONFIG_TABLES = (
     "connections", "sessions", "item_settings", "column_settings", "workspace", "csv_directories",
     "computed_columns", "dev_server_settings", "dev_servers",
@@ -99,10 +99,15 @@ CREATE TABLE IF NOT EXISTS column_settings (
 -- Exactly one row. A typed column rather than a key/value table so the
 -- last-used connection is a real relation: a rename follows it, and
 -- deleting that connection clears it instead of leaving a dangling name.
+-- browser / browser_window (v8) say how urls are opened, and
+-- browser_window_id is the Chrome window dbman owns (see browser.py).
 CREATE TABLE IF NOT EXISTS workspace (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_connection TEXT
-        REFERENCES connections (name) ON DELETE SET NULL ON UPDATE CASCADE
+        REFERENCES connections (name) ON DELETE SET NULL ON UPDATE CASCADE,
+    browser TEXT,
+    browser_window TEXT,
+    browser_window_id TEXT
 );
 -- The directories a csv:// connection shows the .csv files of (v4). dbman
 -- config, edited by browsing this file - so, like `connections`, every
@@ -266,6 +271,9 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
             version = 6
         if version == 6:
             _upgrade_v6(conn)
+            version = 7
+        if version == 7:
+            _upgrade_v7(conn)
         if _missing_tables(conn):
             _restore_tables(conn)
     conn.execute("PRAGMA foreign_keys = ON")
@@ -428,6 +436,20 @@ def _upgrade_v6(conn: sqlite3.Connection) -> None:
     with _transaction(conn):
         _execute_ddl(conn, CHILD_DDL)
         conn.execute("PRAGMA user_version = 7")
+
+
+_V8_WORKSPACE_COLUMNS = ("browser", "browser_window", "browser_window_id")
+
+
+def _upgrade_v7(conn: sqlite3.Connection) -> None:
+    """v8 adds the browser settings to `workspace` (see browser.py). Plain
+    nullable columns, so ALTER TABLE is enough - no rebuild."""
+    with _transaction(conn):
+        present = {row[1] for row in conn.execute("PRAGMA table_info(workspace)")}
+        for column in _V8_WORKSPACE_COLUMNS:
+            if column not in present:
+                conn.execute(f"ALTER TABLE workspace ADD COLUMN {column} TEXT")
+        conn.execute("PRAGMA user_version = 8")
 
 
 def migrate_legacy(base_dir: Path) -> bool:

@@ -12,9 +12,9 @@ shaped it.
 import asyncio
 import math
 import random
-import webbrowser
 from typing import Optional
 
+import browser
 import dev_servers
 
 PAGE_SIZE = 500
@@ -255,5 +255,9 @@ async def open_pr(ctx: TableContext):
     if not url:
         ctx.notify(f"{branch or 'This row'} has no PR", severity="error")
         return
-    webbrowser.open(url)
+    try:
+        browser.open_url(url)
+    except Exception as e:
+        ctx.notify(f"Could not open in browser: {e}", severity="error")
+        return
     ctx.notify("Opened PR in browser")

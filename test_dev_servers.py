@@ -189,7 +189,7 @@ class SettingsTest(Base):
         conn.close()
         with MetaDb(path.parent).read() as c:
             tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], meta_db.SCHEMA_VERSION)
         self.assertTrue({"dev_servers", "dev_server_settings"} <= tables)
 
 

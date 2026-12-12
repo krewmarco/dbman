@@ -44,6 +44,9 @@ from .sqlalchemy_provider import SqlAlchemyProvider
 # what dbman did. Editing them would only make them lie.
 _READ_ONLY = {
     "connections": {"id", "created_at", "last_used_at"},
+    # The Chrome window dbman opens urls in (browser.py): an edited id
+    # would only be replaced by a new window on the next open.
+    "workspace": {"id", "browser_window_id"},
     # dev_servers.py's registry of live processes: an edited pid or port
     # would point stop at the wrong process. Deleting a row is allowed - it
     # forgets the server without stopping it.
@@ -180,6 +183,12 @@ class DbmanMetaProvider(SqlAlchemyProvider):
             return text or None
         if name == "dev_server_settings":
             return _normalize_dev_server_setting(column, value)
+        if name == "workspace" and column == "browser":
+            from browser import normalize_browser
+            return normalize_browser(value)
+        if name == "workspace" and column == "browser_window":
+            from browser import normalize_window
+            return normalize_window(value)
         return value
 
     # ---- Provider methods, routed through the hooks ----
