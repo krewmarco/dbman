@@ -54,3 +54,70 @@ def arrange(columns, rows, settings: Optional[ViewSettings]) -> tuple[list, list
     indices = [columns.index(c) for c in ordered]
     rows = [[row[i] for i in indices] for row in rows]
     return ordered, rows, len(pinned)
+
+
+def tree_depths(values: list, parents: list) -> list:
+    """Each row's depth in the tree, judged from the row order: a row is a
+    child only if its parent is on the path down to it (the parent, or an
+    ancestor's later child, came above it with nothing unrelated between).
+    Sorting by another column therefore flattens the tree rather than
+    drawing it wrong."""
+    depths, path = [], []  # path: (value, depth) from the root down
+    for value, parent in zip(values, parents):
+        depth = 0
+        if parent:
+            while path and path[-1][0] != parent:
+                path.pop()
+            depth = path[-1][1] + 1 if path else 0
+        if not depth:
+            path = []
+        path.append((value, depth))
+        depths.append(depth)
+    return depths
+
+
+def tree_prefixes(depths: list) -> list:
+    """Box-drawing prefixes for rows at `depths` (depth-first order):
+    `├─ ` / `└─ ` before a child, `│  ` under an ancestor with more
+    children still to come."""
+    n = len(depths)
+    last = []
+    for i, d in enumerate(depths):
+        # The last child of its parent if the next row at this depth or
+        # shallower is shallower (or there's none).
+        j = i + 1
+        while j < n and depths[j] > d:
+            j += 1
+        last.append(j == n or depths[j] < d)
+    out, rails = [], []  # rails[k]: an ancestor at depth k+1 has more siblings
+    for d, is_last in zip(depths, last):
+        if d == 0:
+            out.append("")
+            rails = []
+            continue
+        rails = rails[:d - 1]
+        out.append("".join("│  " if r else "   " for r in rails) + ("└─ " if is_last else "├─ "))
+        rails.append(not is_last)
+    return out
+
+
+def indent_tree(columns, rows, display_columns, display_rows) -> list:
+    """display_rows with each tree column's value (Column.tree_parent)
+    prefixed by its place in the tree. Depths come from the full rows
+    (`columns`/`rows`), since the parent column may be hidden; arrange
+    reorders columns, never rows, so the two line up row for row."""
+    out = display_rows
+    names = [c.name for c in columns]
+    for col in display_columns:
+        if not col.tree_parent or col.tree_parent not in names:
+            continue
+        vi, pi = names.index(col.name), names.index(col.tree_parent)
+        depths = tree_depths([r[vi] for r in rows], [r[pi] for r in rows])
+        if not any(depths):
+            continue
+        di = display_columns.index(col)
+        out = [list(r) for r in out] if out is display_rows else out
+        for row, prefix in zip(out, tree_prefixes(depths)):
+            if prefix and isinstance(row[di], str):
+                row[di] = prefix + row[di]
+    return out

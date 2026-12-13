@@ -20,6 +20,12 @@ it (paging forward reads the same snapshot). The PR half is the only network
 round trip, so it's cached for PR_CACHE_SECONDS; `r` drops that cache
 (Provider.reload). Without a GitHub remote or a token, the PR columns stay
 empty and nothing else changes.
+
+Stacks: `parent` is the branch this one is built on (infer_parents), rows
+are stored in tree order (tree_order), and `branch` declares
+Column.tree_parent so the grid indents each branch under its parent.
+`blocks` counts the unfinished branches stacked on top of one: the bottom
+of a tall stack is what to land first.
 """
 import os
 import re
@@ -49,6 +55,7 @@ _PR_LIMIT = 300  # most recently updated PRs considered, besides every open one
 # (name, SQLite type). `branch` is the key: one row per branch.
 _COLUMNS = [
     ("branch", "TEXT PRIMARY KEY"),
+    ("parent", "TEXT"),
     ("worktree", "TEXT"),
     ("pr", "TEXT"),
     ("pr_state", "TEXT"),
@@ -57,6 +64,7 @@ _COLUMNS = [
     ("dirty", "INTEGER"),
     ("updated", "TEXT"),
     ("state", "TEXT"),
+    ("blocks", "INTEGER"),
     ("server", "TEXT"),
     ("server_status", "TEXT"),
 ]
@@ -117,6 +125,10 @@ _VIEWS = {
         "SELECT * FROM work WHERE pr_state = 'merged'",
         "PR merged, but the branch (or its worktree) still exists: the cleanup list",
     ),
+    "stacked": (
+        "SELECT * FROM work WHERE parent != '' OR blocks > 0",
+        "Branches built on another branch, and the branches they're built on",
+    ),
     "running": (
         "SELECT * FROM work WHERE server_status IN ('installing', 'starting', 'running')",
         "Branches with a dev server up or on its way",
@@ -136,6 +148,9 @@ class Branch:
     behind: Optional[int] = None
     dirty: Optional[int] = None
     updated: Optional[int] = None  # committer date of the tip, unix seconds
+    tip: str = ""             # commit sha
+    # Shas of the commits ahead of the base (None: no base to count from).
+    commits: Optional[frozenset] = None
 
 
 @dataclass
@@ -143,6 +158,7 @@ class PullRequest:
     number: int
     state: str  # draft | open | merged | closed
     url: str
+    base: str = ""  # baseRefName: the branch it merges into
 
 
 def derive_state(branch: Branch, pr: Optional[PullRequest], is_default: bool, now: float) -> str:
@@ -169,6 +185,94 @@ def derive_state(branch: Branch, pr: Optional[PullRequest], is_default: bool, no
     if branch.updated is not None and now - branch.updated > STALE_DAYS * 86400:
         state += STALE_SUFFIX
     return state
+
+
+def infer_parents(branches: list, prs: dict, default: Optional[str]) -> dict:
+    """branch name -> the branch it's built on, "" for one built on the
+    default branch (or on nothing we can tell).
+
+    An open PR's base wins: it's what the author declared, and GitHub keeps
+    it right after a squash merge (the child is retargeted), where git
+    ancestry goes wrong. Otherwise git: the nearest other branch whose tip is
+    among this branch's commits ahead of the base, nearest meaning the one
+    with the most commits of its own. Branches sharing a tip are siblings,
+    not parent and child, since neither is built on the other.
+
+    `prs` is branch name -> its picked PullRequest (or None). Cycles (two
+    PRs based on each other) are cut where they close."""
+    by_tip: dict = {}
+    for b in branches:
+        if b.tip and b.commits:
+            by_tip.setdefault(b.tip, []).append(b)
+    parents = {}
+    for b in branches:
+        if b.name == default:
+            continue
+        pr = prs.get(b.name)
+        if pr and pr.state in ("open", "draft") and pr.base:
+            parents[b.name] = "" if pr.base == default else pr.base
+            continue
+        best = None
+        for sha in b.commits or ():
+            if sha == b.tip:
+                continue
+            for c in by_tip.get(sha, ()):
+                if c.name == default or c.tip == b.tip:
+                    continue
+                if best is None or (len(c.commits), best.name) > (len(best.commits), c.name):
+                    best = c
+        parents[b.name] = best.name if best else ""
+    for name in parents:
+        seen = {name}
+        node = parents[name]
+        while node:
+            if node in seen:
+                parents[name] = ""  # cut the loop here
+                break
+            seen.add(node)
+            node = parents.get(node, "")
+    return parents
+
+
+def tree_order(names: list, parents: dict, default: Optional[str]) -> list:
+    """`names` (already in sibling order, newest first) depth-first: the
+    default branch, then each stack's root followed by what's built on it.
+    A parent that isn't a row (a PR based on a branch with no row here)
+    makes its children roots."""
+    present = set(names)
+    children: dict = {}
+    roots = []
+    for n in names:
+        p = parents.get(n, "")
+        if p and p in present:
+            children.setdefault(p, []).append(n)
+        else:
+            roots.append(n)
+    roots.sort(key=lambda n: n != default)  # stable: keeps newest-first
+    out = []
+
+    def walk(n):
+        out.append(n)
+        for c in children.get(n, ()):
+            walk(c)
+    for r in roots:
+        walk(r)
+    return out
+
+
+def count_blocked(parents: dict, done: set) -> dict:
+    """branch -> how many branches stacked above it (transitively) are
+    still unfinished, i.e. not in `done`."""
+    blocks = {n: 0 for n in parents}
+    for n in parents:
+        if n in done:
+            continue
+        p, seen = parents.get(n, ""), {n}
+        while p and p not in seen:
+            seen.add(p)
+            blocks[p] = blocks.get(p, 0) + 1
+            p = parents.get(p, "")
+    return blocks
 
 
 def parse_github_remote(url: str) -> Optional[tuple]:
@@ -210,7 +314,7 @@ def _pr_state(node) -> str:
     return "draft" if node.get("isDraft") else "open"
 
 
-_PR_FIELDS = "number headRefName state isDraft url isCrossRepository"
+_PR_FIELDS = "number headRefName baseRefName state isDraft url isCrossRepository"
 _PR_QUERY = f"""
 query($o: String!, $n: String!, $after: String) {{
   repository(owner: $o, name: $n) {{
@@ -315,19 +419,19 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         """Every local branch, plus origin branches with an open PR and no
         local checkout."""
         local = {}
-        fmt = "%(refname:lstrip=2)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:unix)"
+        fmt = "%(refname:lstrip=2)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:unix)\t%(objectname)"
         for line in self._git(self.root, "for-each-ref", f"--format={fmt}", "refs/heads").splitlines():
-            name, upstream, track, date = line.split("\t")
+            name, upstream, track, date, tip = line.split("\t")
             local[name] = Branch(
                 name=name, upstream=bool(upstream) and track != "[gone]",
-                updated=int(date) if date else None,
+                updated=int(date) if date else None, tip=tip,
             )
         remote = {}
-        fmt = "%(refname:lstrip=3)\t%(committerdate:unix)"
+        fmt = "%(refname:lstrip=3)\t%(committerdate:unix)\t%(objectname)"
         for line in self._git(self.root, "for-each-ref", f"--format={fmt}", "refs/remotes/origin").splitlines():
-            name, date = line.split("\t")
+            name, date, tip = line.split("\t")
             if name != "HEAD" and name not in local and name in open_pr_branches:
-                remote[name] = Branch(name=name, remote_only=True, updated=int(date) if date else None)
+                remote[name] = Branch(name=name, remote_only=True, updated=int(date) if date else None, tip=tip)
 
         root = Path(self.root)
         for path, branch in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain")):
@@ -347,13 +451,16 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
     def _fill_counts(self, b: Branch) -> None:
         ref = f"refs/remotes/origin/{b.name}" if b.remote_only else f"refs/heads/{b.name}"
         if self.base:
+            # The ahead side's shas, not just a count: infer_parents finds
+            # what a branch is built on among them. Still one call.
             try:
-                behind, ahead = self._git(
-                    self.root, "rev-list", "--left-right", "--count", f"{self.base}...{ref}",
-                ).split()
-                b.ahead, b.behind = int(ahead), int(behind)
-            except (RuntimeError, ValueError):
+                out = self._git(self.root, "rev-list", "--left-right", f"{self.base}...{ref}")
+            except RuntimeError:
                 pass
+            else:
+                lines = out.split()
+                commits = frozenset(line[1:] for line in lines if line.startswith(">"))
+                b.ahead, b.behind, b.commits = len(commits), len(lines) - len(commits), commits
         if b.worktree_path and os.path.isdir(b.worktree_path):
             try:
                 status = self._git(b.worktree_path, "status", "--porcelain")
@@ -412,7 +519,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 continue
             numbers.add(node["number"])
             prs.setdefault(node["headRefName"], []).append(
-                PullRequest(node["number"], _pr_state(node), node["url"]))
+                PullRequest(node["number"], _pr_state(node), node["url"], node.get("baseRefName") or ""))
         # `open` came first in `nodes`; pick_pr wants newest-first among the
         # rest, which `recent` already is.
         self._prs, self.pr_error = prs, None
@@ -434,6 +541,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             servers, open_path = {}, ""
         now = time.time()
         default = self.default_branch
+        picked = {b.name: pick_pr(prs.get(b.name, [])) for b in branches}
+        parents = infer_parents(branches, picked, default)
         rows, urls, worktrees, by_branch = [], {}, {}, {}
         for b in branches:
             server = servers.get(b.worktree_path) if b.worktree_path else None
@@ -441,15 +550,17 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 worktrees[b.name] = b.worktree_path
             if server:
                 by_branch[b.name] = server
-            pr = pick_pr(prs.get(b.name, []))
+            pr = picked[b.name]
             if pr:
                 urls[b.name] = pr.url
             updated = (datetime.fromtimestamp(b.updated).strftime("%Y-%m-%d %H:%M")
                        if b.updated is not None else "")
             rows.append((
-                b.name, b.worktree, f"#{pr.number}" if pr else "", pr.state if pr else "",
+                b.name, parents.get(b.name, ""), b.worktree,
+                f"#{pr.number}" if pr else "", pr.state if pr else "",
                 b.ahead, b.behind, b.dirty, updated,
                 derive_state(b, pr, b.name == default and not b.remote_only, now),
+                None,  # blocks, filled in below once every state is known
                 # The url only while it answers (a dead link is worse than
                 # none), and the one opening it leads to, open_path included:
                 # `o` and `y` on the cell must agree with space on the row.
@@ -457,7 +568,18 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 if server and server.status == dev_servers.RUNNING else "",
                 server.status if server else "",
             ))
-        rows.sort(key=lambda r: r[7], reverse=True)  # newest activity first
+        # Newest activity first among siblings, then depth-first so each
+        # branch sits right under the one it's built on (the grid's tree
+        # indent needs exactly that order). No ORDER BY anywhere means rowid
+        # order, i.e. this one, until the user sorts.
+        names = [n for n, _ in _COLUMNS]
+        i_updated, i_state, i_blocks = names.index("updated"), names.index("state"), names.index("blocks")
+        rows.sort(key=lambda r: r[i_updated], reverse=True)
+        done = {r[0] for r in rows if r[i_state].split(STALE_SUFFIX)[0] in ("merged", "closed")}
+        blocks = count_blocked(parents, done)
+        by_name = {r[0]: r for r in rows}
+        rows = [by_name[n][:i_blocks] + (blocks.get(n, 0),) + by_name[n][i_blocks + 1:]
+                for n in tree_order(list(by_name), parents, default)]
         with self.engine.begin() as conn:
             conn.exec_driver_sql(f"DELETE FROM {WORK_TABLE}")
             if rows:
@@ -495,7 +617,10 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 "pr_state": PR_STATE_OPTIONS, "state": STATE_OPTIONS,
                 "server_status": SERVER_STATUS_OPTIONS,
             }.get(c.name, ())
-            out.append(replace(c, read_only=True, options=options, primary_key=c.name == "branch"))
+            out.append(replace(
+                c, read_only=True, options=options, primary_key=c.name == "branch",
+                tree_parent="parent" if c.name == "branch" else None,
+            ))
         return out
 
     def get_schema(self, name, item_type) -> list:

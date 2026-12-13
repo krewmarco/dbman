@@ -2099,7 +2099,12 @@ class DbMan(App):
                     # columns, themed by $dbman-key-column-background).
                     display_columns, display_rows, pinned = table_model.arrange(page_columns, page_rows, view_settings)
                     table_widget.fixed_columns = pinned
-                    column_widths = compute_column_widths(display_columns, display_rows, view_settings)
+                    # A tree column (Column.tree_parent) is drawn indented
+                    # under its parents. Only what's drawn: row_values and
+                    # everything reading them (copy, search, edit) keep the
+                    # plain value.
+                    shown_rows = table_model.indent_tree(page_columns, page_rows, display_columns, display_rows)
+                    column_widths = compute_column_widths(display_columns, shown_rows, view_settings)
                     self.column_widths = column_widths
                     # What each column *would* be without its override, so
                     # ColumnMetadataTable can show "auto (25)". The old
@@ -2107,16 +2112,16 @@ class DbMan(App):
                     # already has the override folded in - so it reported
                     # the override back as the auto width.
                     self.auto_column_widths = compute_column_widths(
-                        display_columns, display_rows, ViewSettings()
+                        display_columns, shown_rows, ViewSettings()
                     )
                     # Likewise "fit (87)": the width each column would get
                     # sized to its longest loaded value.
                     self.fit_column_widths = compute_column_widths(
-                        display_columns, display_rows,
+                        display_columns, shown_rows,
                         ViewSettings(fit=[c.name for c in display_columns]),
                     )
                     self.columns_by_name = {c.name: c for c in display_columns}
-                    rendered_rows = truncate_rows(display_columns, display_rows, column_widths)
+                    rendered_rows = truncate_rows(display_columns, shown_rows, column_widths)
                     # Paint enum-valued cells in their option colors. Must
                     # follow truncation - see cell_render.stylize_row.
                     no_color = set(view_settings.no_color)

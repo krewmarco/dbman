@@ -48,6 +48,12 @@ class Column:
     # only knows its own columns, and the label matters once a table mixes
     # sources (computed columns now; cross-provider joins later).
     source: Optional[str] = None
+    # This column's values form a tree: `tree_parent` names the column that
+    # holds each row's parent (a value of this column, or empty for a root).
+    # The grid then indents each value under its parent (table_model.
+    # indent_tree) wherever the rows come in depth-first order - a display
+    # prefix only, never part of the value. GitWorkspaceProvider's branches.
+    tree_parent: Optional[str] = None
 
 
 @dataclass(frozen=True)
