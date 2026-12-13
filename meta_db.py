@@ -26,7 +26,7 @@ DB_FILENAME = "dbman.sqlite"
 LEGACY_WORKSPACE = "dbman.json"
 LEGACY_SETTINGS_DIR = ".dbman"
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 CONFIG_TABLES = (
     "connections", "sessions", "item_settings", "column_settings", "workspace", "csv_directories",
     "computed_columns", "dev_server_settings", "dev_servers", "dev_server_branches",
@@ -52,7 +52,10 @@ CREATE TABLE IF NOT EXISTS connections (
     url TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     last_used_at TEXT,
-    notes TEXT
+    notes TEXT,
+    -- The connection picker's ('c') order: ascending, unset last, then by
+    -- id. J/K in the picker renumber it; it's also editable here.
+    sort_order INTEGER
 );
 """
 CHILD_DDL = """
@@ -271,6 +274,9 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
         # CHILD_DDL).
         if version == 1:
             _upgrade_v1(conn)
+            # v1's rebuild recreates the child tables but keeps
+            # `connections` as it was, so it still lacks v10's column.
+            _upgrade_v9(conn)
         if version == 2:
             _upgrade_v2(conn)
             version = 3
@@ -291,6 +297,9 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
             version = 8
         if version == 8:
             _upgrade_v8(conn)
+            version = 9
+        if version == 9:
+            _upgrade_v9(conn)
         if _missing_tables(conn):
             _restore_tables(conn)
     conn.execute("PRAGMA foreign_keys = ON")
@@ -474,6 +483,16 @@ def _upgrade_v8(conn: sqlite3.Connection) -> None:
     with _transaction(conn):
         _execute_ddl(conn, CHILD_DDL)
         conn.execute("PRAGMA user_version = 9")
+
+
+def _upgrade_v9(conn: sqlite3.Connection) -> None:
+    """v10 adds connections.sort_order, the connection picker's order. A
+    plain nullable column, so ALTER TABLE is enough."""
+    with _transaction(conn):
+        present = {row[1] for row in conn.execute("PRAGMA table_info(connections)")}
+        if present and "sort_order" not in present:
+            conn.execute("ALTER TABLE connections ADD COLUMN sort_order INTEGER")
+        conn.execute("PRAGMA user_version = 10")
 
 
 def migrate_legacy(base_dir: Path) -> bool:

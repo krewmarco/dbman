@@ -24,6 +24,18 @@ class ConnectionSession:
     cursor_column: Optional[int] = None
 
 
+def connection_kind(url: str) -> str:
+    """A short provider label for a connection url, for the picker: the
+    scheme (`notion`, `github`, `csv`, ...), with `couchdbs` folded into
+    `couchdb` and a bare path - which create_provider treats as SQLite -
+    as `sqlite`. Never anything from past the scheme, so no secret."""
+    scheme, sep, _ = url.partition("://")
+    if not sep:
+        return "sqlite"
+    scheme = scheme.lower().split("+", 1)[0]
+    return {"couchdbs": "couchdb", "postgres": "postgresql"}.get(scheme, scheme)
+
+
 class WorkspaceStore:
     """Named connections plus each one's last-viewed item/cursor, in
     `<base_dir>/dbman.sqlite`. `resolve()` turns a CLI argument (or none,
@@ -41,13 +53,15 @@ class WorkspaceStore:
         self.path = self.db.path
 
     def _connections(self) -> dict[str, str]:
-        """name -> url, in the order they were first saved."""
+        """name -> url, in picker order: `sort_order` ascending, connections
+        without one after those, then the order they were first saved."""
         with self.db.read() as conn:
             if conn is None:
                 return {}
             rows = conn.execute(
                 "SELECT name, url FROM connections"
-                " WHERE name IS NOT NULL AND name != '' AND url IS NOT NULL AND url != '' ORDER BY id"
+                " WHERE name IS NOT NULL AND name != '' AND url IS NOT NULL AND url != ''"
+                " ORDER BY sort_order IS NULL, sort_order, id"
             ).fetchall()
         return dict(rows)
 
@@ -93,6 +107,21 @@ class WorkspaceStore:
 
     def list_connections(self) -> list[str]:
         return list(self._connections())
+
+    def list_connection_kinds(self) -> list[tuple[str, str]]:
+        """(name, provider kind) in picker order - see `connection_kind`."""
+        return [(name, connection_kind(url)) for name, url in self._connections().items()]
+
+    def set_connection_order(self, names: list[str]) -> None:
+        """Persist `names` as the picker order, renumbering `sort_order` in
+        steps of 10 (room to slot one in by hand when browsing the table).
+        Connections not named keep their value, so a partial list can't
+        reorder what it didn't mention."""
+        with self.db.write() as conn:
+            conn.executemany(
+                "UPDATE connections SET sort_order = ? WHERE name = ?",
+                [((i + 1) * 10, name) for i, name in enumerate(names)],
+            )
 
     def upsert_connection(self, name: str, url: str) -> None:
         with self.db.write() as conn:
