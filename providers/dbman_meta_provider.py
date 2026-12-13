@@ -111,6 +111,10 @@ def _normalize_dev_server_setting(column: str, value):
         if column == "port_base" and int(text_value) >= 65536:
             raise ValueError("port_base must be a port (1-65535)")
         return int(text_value)
+    if column == "open_path":
+        # Stored the way it's used, so what's in the grid is what's opened.
+        from dev_servers import normalize_open_path
+        return normalize_open_path(value) or None
     if column == "exclude_ports":
         from dev_servers import parse_ports
         return ", ".join(str(p) for p in parse_ports(text_value))
@@ -183,6 +187,15 @@ class DbmanMetaProvider(SqlAlchemyProvider):
             return text or None
         if name == "dev_server_settings":
             return _normalize_dev_server_setting(column, value)
+        if name == "dev_server_branches" and column == "port":
+            text_value = str(value if value is not None else "").strip()
+            if not text_value:
+                return None
+            if not text_value.isdigit() or not 0 < int(text_value) < 65536:
+                raise ValueError("port must be a port (1-65535)")
+            return int(text_value)
+        if name == "dev_server_branches" and column == "serve_command":
+            return str(value or "").strip() or None
         if name == "workspace" and column == "browser":
             from browser import normalize_browser
             return normalize_browser(value)

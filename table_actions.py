@@ -196,7 +196,7 @@ async def start_dev_server(ctx: TableContext):
     if target is None:
         return
     servers = ctx.provider.dev_servers
-    settings = servers.settings(target.connection)
+    settings = servers.settings(target.connection, target.branch)
     if not settings.serve_command:
         root = getattr(ctx.provider, "root", target.worktree_path)
         command = await ctx.prompt(
@@ -207,7 +207,7 @@ async def start_dev_server(ctx: TableContext):
         if command is None:
             return
         servers.set_serve_command(target.connection, command)
-        settings = servers.settings(target.connection)
+        settings = servers.settings(target.connection, target.branch)
 
     ctx.notify(f"Starting {target.branch}...")
     try:
@@ -216,10 +216,48 @@ async def start_dev_server(ctx: TableContext):
         ctx.notify(f"Can't start: {e}", severity="error")
         return
     if server.status == dev_servers.RUNNING:
-        ctx.notify(f"{target.connection} · {target.branch} → {server.url}")
+        url = dev_servers.open_url(server.url, settings.open_path)
+        ctx.notify(f"{target.connection} · {target.branch} → {url}")
     else:
         tail = dev_servers.log_tail(server, 5).strip()
         ctx.notify(f"{target.branch}: {server.status}\n{tail}", severity="error")
+
+
+def parse_port(text: str) -> tuple:
+    """For a prompt: a port, or blank for none. (value, error); the value
+    is a list so a blank (unpin) isn't mistaken for a cancel."""
+    text = text.strip()
+    if not text:
+        return [None], None
+    if not text.isdigit() or not 0 < int(text) < 65536:
+        return None, "Enter a port (1-65535), or leave it blank to unpin"
+    return [int(text)], None
+
+
+async def pin_dev_server_port(ctx: TableContext):
+    """Always run the cursor row's branch on one port - for a browser
+    holding data for that origin, or a port something else (a tailnet
+    proxy) points at. Saved in dbman.sqlite's dev_server_branches."""
+    target = _target(ctx)
+    if target is None:
+        return
+    servers = ctx.provider.dev_servers
+    current = servers.settings(target.connection, target.branch).port
+    answer = await ctx.prompt(
+        f"Port for {target.branch}'s dev server (blank: pick a free one each time)",
+        str(current or ""), parse_port,
+    )
+    if answer is None:
+        return
+    port = answer[0]
+    try:
+        servers.set_branch_port(target.connection, target.branch, port)
+    except Exception as e:
+        ctx.notify(f"Can't pin: {e}", severity="error")
+        return
+    running = servers.get(target.worktree_path)
+    restart = " (restart its server to move it)" if running and running.active and running.port != port else ""
+    ctx.notify(f"{target.branch} → port {port}{restart}" if port else f"{target.branch} unpinned{restart}")
 
 
 async def stop_dev_server(ctx: TableContext):

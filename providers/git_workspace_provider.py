@@ -429,8 +429,9 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         branches = self.scan_branches(open_branches)
         try:
             servers = {s.worktree_path: s for s in self.dev_servers.reconcile()}
+            open_path = self.dev_servers.settings(self.connection_name).open_path
         except Exception:
-            servers = {}
+            servers, open_path = {}, ""
         now = time.time()
         default = self.default_branch
         rows, urls, worktrees, by_branch = [], {}, {}, {}
@@ -449,8 +450,11 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 b.name, b.worktree, f"#{pr.number}" if pr else "", pr.state if pr else "",
                 b.ahead, b.behind, b.dirty, updated,
                 derive_state(b, pr, b.name == default and not b.remote_only, now),
-                # The url only while it answers: a dead link is worse than none.
-                server.url if server and server.status == dev_servers.RUNNING else "",
+                # The url only while it answers (a dead link is worse than
+                # none), and the one opening it leads to, open_path included:
+                # `o` and `y` on the cell must agree with space on the row.
+                dev_servers.open_url(server.url, open_path)
+                if server and server.status == dev_servers.RUNNING else "",
                 server.status if server else "",
             ))
         rows.sort(key=lambda r: r[7], reverse=True)  # newest activity first
@@ -528,7 +532,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         """The running dev server (plus open_path), else the PR."""
         server = self._servers.get(row_key.value)
         if server and server.status == dev_servers.RUNNING and server.url:
-            return server.url + self.dev_servers.settings(self.connection_name).open_path
+            return dev_servers.open_url(server.url, self.dev_servers.settings(self.connection_name).open_path)
         url = self.pr_url(row_key.value)
         if not url:
             raise ValueError(f"{row_key.value} has no running server and no PR")

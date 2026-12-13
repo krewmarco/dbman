@@ -4,7 +4,8 @@ Start a branch's dev server on a free port, see whether it's still up, stop
 it, read its log. The registry is `dbman.sqlite`'s `dev_servers` table, so
 browsing that file shows every server dbman started, across every
 connection; per-connection settings (the serve command, the port range,
-...) are its `dev_server_settings` table.
+...) are its `dev_server_settings` table, and per-branch overrides (a
+pinned port, another serve command) its `dev_server_branches` table.
 
 Deliberately independent of any provider: a caller hands over a `Target`
 (which connection, which worktree, which branch) and gets `Server` rows
@@ -62,6 +63,10 @@ class Settings:
     exclude_ports: tuple = (5173,)
     open_path: str = ""
     ready_timeout: int = 60
+    # From dev_server_branches: this branch's own port, used exactly, and
+    # the ports other branches have pinned, which the pick skips.
+    port: Optional[int] = None
+    reserved_ports: tuple = ()
 
 
 @dataclass
@@ -106,6 +111,27 @@ def guess_commands(root: str) -> tuple:
     if os.path.exists(os.path.join(root, "package.json")):
         return "npm install", "npm run dev -- --port {port} --strictPort --host 127.0.0.1"
     return "", ""
+
+
+def normalize_open_path(text) -> str:
+    """open_path as a path that can follow the server's origin: "/x",
+    "/?a=b". Typed without its leading part, "uploadOnInit=fine_farm" (a
+    `=` before any `/`) is read as a query and "admin" as a path; a bare
+    "?a=b" or "#x" gets the "/" in front."""
+    text = str(text or "").strip()
+    if not text or text.startswith("/"):
+        return text
+    if text[0] in "?#":
+        return "/" + text
+    if "=" in text.split("/", 1)[0]:
+        return "/?" + text
+    return "/" + text
+
+
+def open_url(base_url: str, open_path) -> str:
+    """Where opening a server leads: its origin plus the connection's
+    open_path."""
+    return base_url.rstrip("/") + normalize_open_path(open_path) if open_path else base_url
 
 
 def port_open(port: int, timeout: float = 0.2) -> bool:
@@ -196,7 +222,9 @@ class DevServers:
                 (connection, install),
             )
 
-    def settings(self, connection: str) -> Settings:
+    def settings(self, connection: str, branch: Optional[str] = None) -> Settings:
+        """The connection's settings, with `branch`'s overrides applied
+        when given."""
         s = Settings()
         with self.meta.read() as conn:
             row = conn and conn.execute(
@@ -215,7 +243,44 @@ class DevServers:
                     pass  # checked on edit (DbmanMetaProvider); a bad value keeps the default
             s.open_path = open_path or ""
             s.ready_timeout = timeout or s.ready_timeout
+        reserved = []
+        for name, port, serve in self.branch_overrides(connection):
+            if name == branch:
+                s.port = port
+                s.serve_command = serve or s.serve_command
+            elif port:
+                reserved.append(port)
+        s.reserved_ports = tuple(reserved)
         return s
+
+    def branch_overrides(self, connection: str) -> list:
+        """(branch, port, serve_command) rows for the connection."""
+        with self.meta.read() as conn:
+            if conn is None:
+                return []
+            return conn.execute(
+                "SELECT branch, port, NULLIF(TRIM(serve_command), '') FROM dev_server_branches"
+                " WHERE connection = ? AND branch IS NOT NULL AND branch != ''", (connection,),
+            ).fetchall()
+
+    def set_branch_port(self, connection: str, branch: str, port: Optional[int]) -> None:
+        """Pin `branch` to `port`, or unpin it with None. A pin held by
+        another branch of the connection is refused: two servers can't
+        share a port."""
+        with self.meta.write() as conn:
+            if port is not None:
+                holder = conn.execute(
+                    "SELECT branch FROM dev_server_branches WHERE connection = ? AND port = ? AND branch != ?",
+                    (connection, port, branch),
+                ).fetchone()
+                if holder:
+                    raise ValueError(f"port {port} is already pinned to {holder[0]}")
+            conn.execute("INSERT OR IGNORE INTO connections (name) VALUES (?)", (connection,))
+            conn.execute(
+                "INSERT INTO dev_server_branches (connection, branch, port) VALUES (?, ?, ?)"
+                " ON CONFLICT(connection, branch) DO UPDATE SET port = excluded.port",
+                (connection, branch, port),
+            )
 
     def set_serve_command(self, connection: str, command: str) -> None:
         with self.meta.write() as conn:
@@ -290,9 +355,18 @@ class DevServers:
     # ---- lifecycle ----
 
     def pick_port(self, settings: Settings) -> int:
-        taken = {s.port for s in self.all() if self.observe(s) in ACTIVE}
+        active = {s.port: s for s in self.all() if self.observe(s) in ACTIVE}
+        if settings.port:
+            # Pinned: that port or nothing. Another port would be another
+            # origin, without the data the pin exists to keep.
+            holder = active.get(settings.port)
+            if holder is not None:
+                raise ValueError(f"port {settings.port} is taken by {holder.branch}'s server ({holder.status})")
+            if not port_free(settings.port):
+                raise ValueError(f"port {settings.port} is in use by something dbman didn't start")
+            return settings.port
         for port in range(settings.port_base, settings.port_base + _PORT_SCAN):
-            if port in settings.exclude_ports or port in taken:
+            if port in settings.exclude_ports or port in settings.reserved_ports or port in active:
                 continue
             if port_free(port):
                 return port

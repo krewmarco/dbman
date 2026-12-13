@@ -24,7 +24,7 @@ import meta_db
 from dev_servers import DevServers, Settings, Target, parse_ports
 from meta_db import MetaDb
 from providers.base import RowKey
-from providers.dbman_meta_provider import _normalize_dev_server_setting
+from providers.dbman_meta_provider import DbmanMetaProvider, _normalize_dev_server_setting
 from providers.git_workspace_provider import GitWorkspaceProvider
 
 PORT_BASE = 18500
@@ -77,6 +77,77 @@ class PortTest(Base):
         server = self.servers.start(self.target, self.settings)
         self.assertEqual(server.port, PORT_BASE)
         self.assertEqual(self.servers.pick_port(self.settings), PORT_BASE + 1)
+
+
+class OpenPathTest(unittest.TestCase):
+
+    def test_normalize(self):
+        for given, want in (("", ""), ("/?uploadOnInit=fine_farm", "/?uploadOnInit=fine_farm"),
+                            ("uploadOnInit=snapshots:latest", "/?uploadOnInit=snapshots:latest"),
+                            ("?a=b", "/?a=b"), ("#top", "/#top"), ("admin", "/admin"),
+                            ("admin/x?a=b", "/admin/x?a=b"), ("  /x  ", "/x")):
+            self.assertEqual(dev_servers.normalize_open_path(given), want, given)
+
+    def test_open_url(self):
+        base = "http://localhost:5174"
+        self.assertEqual(dev_servers.open_url(base, ""), base)
+        self.assertEqual(dev_servers.open_url(base, "uploadOnInit=snapshots:latest"),
+                         "http://localhost:5174/?uploadOnInit=snapshots:latest")
+        self.assertEqual(dev_servers.open_url(base + "/", "/x"), "http://localhost:5174/x")
+
+    def test_browsing_stores_it_normalized(self):
+        self.assertEqual(_normalize_dev_server_setting("open_path", "a=b"), "/?a=b")
+        self.assertIsNone(_normalize_dev_server_setting("open_path", "  "))
+
+
+class BranchOverrideTest(Base):
+
+    def test_pinned_port_and_command_apply_to_their_branch_only(self):
+        self.servers.set_serve_command("conn", "npm run dev")
+        self.servers.set_branch_port("conn", "main", PORT_BASE + 7)
+        with self.meta.write() as c:
+            c.execute("UPDATE dev_server_branches SET serve_command = 'npm run prod' WHERE branch = 'main'")
+        main = self.servers.settings("conn", "main")
+        self.assertEqual((main.port, main.serve_command, main.reserved_ports), (PORT_BASE + 7, "npm run prod", ()))
+        other = self.servers.settings("conn", "feature/x")
+        self.assertEqual((other.port, other.serve_command, other.reserved_ports), (None, "npm run dev", (PORT_BASE + 7,)))
+
+    def test_pick_skips_ports_pinned_by_other_branches(self):
+        settings = Settings(port_base=PORT_BASE, exclude_ports=(), reserved_ports=(PORT_BASE,))
+        self.assertEqual(self.servers.pick_port(settings), PORT_BASE + 1)
+
+    def test_pinned_port_is_used_exactly_or_refused(self):
+        pinned = Settings(serve_command=SERVE, port_base=PORT_BASE, exclude_ports=(), ready_timeout=15,
+                          port=PORT_BASE + 9)
+        server = self.servers.start(self.target, pinned)
+        self.assertEqual((server.port, server.status), (PORT_BASE + 9, "running"))
+        other = Target("conn", str(self.dir), "other")
+        with self.assertRaisesRegex(ValueError, "taken by feature/x"):
+            self.servers.start(other, pinned)
+        self.servers.stop(server.worktree_path)
+        with socket.socket() as held:
+            held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            held.bind(("127.0.0.1", PORT_BASE + 9))
+            held.listen()
+            with self.assertRaisesRegex(ValueError, "didn't start"):
+                self.servers.pick_port(pinned)
+
+    def test_a_port_pins_to_one_branch(self):
+        self.servers.set_branch_port("conn", "main", 7135)
+        with self.assertRaisesRegex(ValueError, "pinned to main"):
+            self.servers.set_branch_port("conn", "feature/x", 7135)
+        self.servers.set_branch_port("conn", "main", None)
+        self.servers.set_branch_port("conn", "feature/x", 7135)
+        self.assertEqual(self.servers.settings("conn", "feature/x").port, 7135)
+
+    def test_browsing_normalizes(self):
+        norm = DbmanMetaProvider._normalize_value
+        self.assertEqual(norm("dev_server_branches", "port", " 5199 "), 5199)
+        self.assertIsNone(norm("dev_server_branches", "port", ""))
+        self.assertIsNone(norm("dev_server_branches", "serve_command", "  "))
+        for bad in ("x", "0", "70000"):
+            with self.assertRaises(ValueError):
+                norm("dev_server_branches", "port", bad)
 
 
 class LifecycleTest(Base):
@@ -225,13 +296,13 @@ class ProviderTest(Base):
             self.p.dev_server_target("work", "table", RowKey("nope"))
 
         with mock.patch.object(DevServers, "settings", return_value=Settings(
-                serve_command=SERVE, port_base=PORT_BASE, exclude_ports=(), ready_timeout=15, open_path="/?x=1")):
+                serve_command=SERVE, port_base=PORT_BASE, exclude_ports=(), ready_timeout=15, open_path="x=1")):
             server = self.p.dev_servers.start(target, self.p.dev_servers.settings("conn"))
             row = self.row("feature/x")
-            self.assertEqual((row["server"], row["server_status"]), (server.url, "running"))
+            self.assertEqual((row["server"], row["server_status"]), (server.url + "/?x=1", "running"))
             running = {r[0] for r in self.p.get_page("running", "view", {}, None, 500).rows}
             self.assertEqual(running, {"feature/x"})
-            self.assertEqual(self.p.open_row("work", "table", RowKey("feature/x")).value, server.url + "/?x=1")
+            self.assertEqual(self.p.open_row("work", "table", RowKey("feature/x")).value, row["server"])
 
             os.killpg(server.pgid, signal.SIGKILL)
             time.sleep(0.5)

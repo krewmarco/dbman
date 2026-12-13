@@ -2960,9 +2960,10 @@ class DbMan(App):
         if screen is self.screen_stack[0] and self._can_run_row_action():
             if self.provider.supports_dev_servers(self.current_item, self.current_type):
                 for title, help_text, action in (
-                    ("start dev server", "Run the cursor row's worktree on a free port", table_actions.start_dev_server),
+                    ("start dev server", "Run the cursor row's worktree on its pinned port, else a free one", table_actions.start_dev_server),
                     ("stop dev server", "Stop the cursor row's dev server (its whole process group)", table_actions.stop_dev_server),
                     ("show server log", "The last lines of the cursor row's dev server log", table_actions.show_server_log),
+                    ("pin dev server port", "Always run the cursor row's branch on one port", table_actions.pin_dev_server_port),
                 ):
                     yield SystemCommand(f"dbman: {title}", help_text, partial(self._run_table_action, action))
             if hasattr(self.provider, "pr_url"):

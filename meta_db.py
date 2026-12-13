@@ -26,10 +26,10 @@ DB_FILENAME = "dbman.sqlite"
 LEGACY_WORKSPACE = "dbman.json"
 LEGACY_SETTINGS_DIR = ".dbman"
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 CONFIG_TABLES = (
     "connections", "sessions", "item_settings", "column_settings", "workspace", "csv_directories",
-    "computed_columns", "dev_server_settings", "dev_servers",
+    "computed_columns", "dev_server_settings", "dev_servers", "dev_server_branches",
 )
 
 # The whole schema, and the one place it lives. Browsing dbman.sqlite shows
@@ -149,6 +149,20 @@ CREATE TABLE IF NOT EXISTS dev_server_settings (
     exclude_ports TEXT DEFAULT '5173',
     open_path TEXT,
     ready_timeout INTEGER DEFAULT 60
+);
+-- Per-branch overrides of dev_server_settings (v9). `port` pins the
+-- branch to one port - used exactly or not at all, since a browser's
+-- stored data belongs to its origin - and keeps it out of every other
+-- branch's pick. An empty `serve_command` falls back to the connection's.
+-- Every column may be NULL so `a` adds a blank row to fill in.
+CREATE TABLE IF NOT EXISTS dev_server_branches (
+    id INTEGER PRIMARY KEY,
+    connection TEXT
+        REFERENCES connections (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    branch TEXT,
+    port INTEGER,
+    serve_command TEXT,
+    UNIQUE (connection, branch)
 );
 -- Every dev server dbman started, one per worktree (v7). Maintained by
 -- dev_servers.py, so read-only when browsed. Deleting a connection keeps
@@ -274,6 +288,9 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
             version = 7
         if version == 7:
             _upgrade_v7(conn)
+            version = 8
+        if version == 8:
+            _upgrade_v8(conn)
         if _missing_tables(conn):
             _restore_tables(conn)
     conn.execute("PRAGMA foreign_keys = ON")
@@ -450,6 +467,13 @@ def _upgrade_v7(conn: sqlite3.Connection) -> None:
             if column not in present:
                 conn.execute(f"ALTER TABLE workspace ADD COLUMN {column} TEXT")
         conn.execute("PRAGMA user_version = 8")
+
+
+def _upgrade_v8(conn: sqlite3.Connection) -> None:
+    """v9 adds dev_server_branches, the same way v4 added csv_directories."""
+    with _transaction(conn):
+        _execute_ddl(conn, CHILD_DDL)
+        conn.execute("PRAGMA user_version = 9")
 
 
 def migrate_legacy(base_dir: Path) -> bool:
