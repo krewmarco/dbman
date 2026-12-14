@@ -29,7 +29,7 @@ LEGACY_SETTINGS_DIR = ".dbman"
 SCHEMA_VERSION = 6
 CONFIG_TABLES = (
     "connections", "sessions", "item_settings", "column_settings", "workspace", "csv_directories",
-    "computed_columns",
+    "computed_columns", "relations",
 )
 
 # The whole schema, and the one place it lives. Browsing dbman.sqlite shows
@@ -130,6 +130,25 @@ CREATE TABLE IF NOT EXISTS computed_columns (
     item TEXT,
     column_name TEXT,
     expression TEXT,
+    UNIQUE (connection, item, column_name)
+);
+-- Declared relationships (see relations.py): `column_name` of `item` holds
+-- values of `target_column` of `target_item`, which may live in another
+-- connection - dbman owns these because neither side's schema can (a git
+-- branch's PR number pointing into a GitHub table). One per column. Added
+-- without a SCHEMA_VERSION bump: _restore_tables creates any missing config
+-- table at every version, so branches adding tables in parallel can't
+-- collide on a version number.
+CREATE TABLE IF NOT EXISTS relations (
+    id INTEGER PRIMARY KEY,
+    connection TEXT
+        REFERENCES connections (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    item TEXT,
+    column_name TEXT,
+    target_connection TEXT
+        REFERENCES connections (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    target_item TEXT,
+    target_column TEXT,
     UNIQUE (connection, item, column_name)
 );
 """

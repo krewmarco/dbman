@@ -45,7 +45,12 @@ class RowEdit:
     Either way the chosen text goes to `apply`, the on-edit hook, which
     interprets it ("fit", "45", "auto" are all one Width) and returns an
     error message to refuse it - the text box then stays open with what was
-    typed - or None. A cancelled edit never calls it."""
+    typed - or None. A cancelled edit never calls it.
+
+    `apply` may instead return another RowEdit: the next step of a chained
+    edit, opened as soon as this one closes (a relation's target is picked
+    as connection, then table, then column). Cancelling any step abandons
+    the rest; earlier steps should only record their choice, not save."""
     title: str
     value: str
     apply: Callable[[str], Optional[str]]
@@ -338,9 +343,14 @@ class VirtualTableScreen(ModalScreen):
         if edit is None:
             self.notify("This row is read-only", severity="warning")
             return
+        self._run_edit(edit, key)
+
+    def _run_edit(self, edit: RowEdit, key):
         if not edit.options:
-            def typed(applied):
-                if applied:
+            def typed(outcome):
+                if isinstance(outcome, RowEdit):
+                    self._run_edit(outcome, key)
+                elif outcome:
                     self._populate(keep_key=key)
             self.app.push_screen(PromptScreen(edit), typed)
             return
@@ -349,9 +359,12 @@ class VirtualTableScreen(ModalScreen):
             # None is a cancel; "" can't happen without a (none) row.
             if not value:
                 return
-            error = edit.apply(value)
-            if error:
-                self.notify(error, severity="error")
+            outcome = edit.apply(value)
+            if isinstance(outcome, RowEdit):
+                self._run_edit(outcome, key)
+                return
+            if outcome:
+                self.notify(outcome, severity="error")
             self._populate(keep_key=key)
         picker = OptionPickerTable(edit.title, edit.options, [edit.value], multi=False, allow_none=False)
         self.app.push_screen(VirtualTableScreen(picker), picked)
@@ -445,9 +458,12 @@ class PromptScreen(ModalScreen):
         self.query_one(Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        error = self.prompt.apply(event.value)
-        if error:
-            self.notify(error, severity="error")
+        outcome = self.prompt.apply(event.value)
+        if isinstance(outcome, RowEdit):
+            self.dismiss(outcome)  # the next step of a chained edit
+            return
+        if outcome:
+            self.notify(outcome, severity="error")
             return
         self.dismiss(True)
 

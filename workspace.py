@@ -94,6 +94,10 @@ class WorkspaceStore:
     def list_connections(self) -> list[str]:
         return list(self._connections())
 
+    def connection_urls(self) -> dict[str, str]:
+        """name -> url of every connectable saved connection."""
+        return self._connections()
+
     def upsert_connection(self, name: str, url: str) -> None:
         with self.db.write() as conn:
             conn.execute(

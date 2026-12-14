@@ -25,6 +25,7 @@ from rich.text import Text
 # Import LookupPlugin from plugins folder
 from plugins.lookup import LookupPlugin, LookupSelectScreen, LookupConfigScreen
 from providers import create_provider
+import relations
 from view_settings import (
     ViewSettings, ViewSettingsStore, derive_db_name,
     compute_column_widths, forget_column, truncate_rows,
@@ -1569,6 +1570,9 @@ class DbMan(App):
         self.db_url = db_url
         self.workspace = workspace
         self.workspace_name = workspace_name
+        # Other connections' providers, opened while picking a relation's
+        # target (see _relation_catalog).
+        self._relation_providers = {}
         self.current_item = None
         self.current_type = None
         self.rows_editable = False
@@ -2538,6 +2542,8 @@ class DbMan(App):
             table_columns=self.table_columns,
             auto_width=self.auto_column_widths.get(column_name),
             fit_width=self.fit_column_widths.get(column_name),
+            relation=relations.read_relations(self.view_settings.connection, self.current_item).get(column_name),
+            catalog=self._relation_catalog(),
         )
 
         def done(changed):
@@ -2555,6 +2561,14 @@ class DbMan(App):
             self.load_item(self.current_item, self.current_type)
 
         self.push_screen(VirtualTableScreen(table, edit_key=edit_key), done)
+
+    def _relation_catalog(self):
+        """What a column's References can point at: every saved connection.
+        Providers connected to while picking are kept on the app, so the
+        next pick doesn't reconnect; the current one is always ours."""
+        urls = self.workspace.connection_urls() if self.workspace is not None else {}
+        self._relation_providers[self.view_settings.connection] = self.provider
+        return relations.RelationCatalog(urls, create_provider, self._relation_providers)
 
     def action_hide_column(self):
         """'z' in column select mode: hide the column-mode-selected column
@@ -3524,6 +3538,7 @@ class DbMan(App):
             if not do_delete:
                 return
             computed.delete_binding(connection, item, name)
+            relations.clear_relation(connection, item, name)
             settings = self.view_settings.get(item)
             forget_column(settings, name)
             self.view_settings.save(item, settings)
@@ -3849,8 +3864,12 @@ class DbMan(App):
             if notify:
                 self.notify(f"Computed columns unavailable: {e}", severity="warning")
             bindings = []
+        try:
+            item_relations = relations.read_relations(self.view_settings.connection, item)
+        except Exception:
+            item_relations = {}  # a header mark isn't worth failing a load over
         columns, rows, errors = table_model.source_table(
-            columns, rows, self.view_settings.connection, bindings,
+            columns, rows, self.view_settings.connection, bindings, item_relations,
         )
         if notify:
             for message in errors:

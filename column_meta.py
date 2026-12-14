@@ -18,6 +18,11 @@ expression, e.g. `bst.bst_url(row.ref, row.translation)` (see computed.py),
 checked as it's typed against the plugin and the table's columns. A
 provider column's Source is a fact - the connection it comes from.
 
+Any column can declare References: the column in some saved connection's
+table whose values it holds (relations.py). `e` picks it in three steps -
+connection, table or view, column - and connects to the chosen connection
+only once it's picked.
+
 See PLANNING_space-vs-edit-keybinding.md, whose follow-on section proposed
 exactly this slot for per-column configuration.
 """
@@ -26,7 +31,8 @@ from dataclasses import replace
 from rich.text import Text
 
 import computed
-from cell_render import COMPUTED_GLYPH, KEY_GLYPH
+import relations
+from cell_render import COMPUTED_GLYPH, KEY_GLYPH, REFERENCE_GLYPH
 from providers.base import Column, ColumnOption
 from view_settings import rename_column
 from virtual_table import RowEdit, VirtualRow, VirtualTable
@@ -38,6 +44,7 @@ NONE = Text("—", style="grey62")
 # Fixed-choice settings edit like an enum column: `e` picks from these.
 YES_NO = (ColumnOption("yes", "green"), ColumnOption("no", "gray"))
 SORT_OPTIONS = (ColumnOption("ascending"), ColumnOption("descending"), ColumnOption("none"))
+NO_REFERENCE = "(no reference)"
 
 
 class ColumnMetadataTable(VirtualTable):
@@ -60,7 +67,7 @@ class ColumnMetadataTable(VirtualTable):
     # and because a read-only column is worth knowing before you try to edit.
     def __init__(self, column: Column, item_name: str, view_settings_store,
                  visible_column_count: int, auto_width=None, fit_width=None,
-                 computed_expression=None, table_columns=()):
+                 computed_expression=None, table_columns=(), relation=None, catalog=None):
         self.column = column
         # The expression behind a computed column, which is its Source.
         self.computed_expression = computed_expression
@@ -78,6 +85,10 @@ class ColumnMetadataTable(VirtualTable):
         # The longest loaded value's width, for the same reason: "fit (87)"
         # says what typing `fit` would get you before you type it.
         self.fit_width = fit_width
+        # This column's declared relation (relations.Relation), and where a
+        # new one can point (relations.RelationCatalog; None: not offered).
+        self.relation = relation
+        self.catalog = catalog
         self.title = f"Column: {column.name}"
         self.changed = False
         self.error = None
@@ -105,6 +116,11 @@ class ColumnMetadataTable(VirtualTable):
             return Text.assemble(f"{COMPUTED_GLYPH} ", ("no expression yet - e to set", "grey62"))
         return Text(f"{COMPUTED_GLYPH} {self.computed_expression}")
 
+    def _references_value(self):
+        if not self.relation:
+            return NONE
+        return Text(f"{REFERENCE_GLYPH} {self.relation.label()}")
+
     def _sort_value(self):
         name = self._sort_name()
         return NONE if name == "none" else Text(name)
@@ -123,6 +139,8 @@ class ColumnMetadataTable(VirtualTable):
             rows.append(VirtualRow(None, [
                 Text("Key", style="grey62"), Text(f"{KEY_GLYPH} primary key, pinned left", style="grey62"),
             ]))
+        if self.catalog is not None or self.relation:
+            rows.append(VirtualRow("references", [Text("References"), self._references_value()]))
         rows += [
             VirtualRow(None, [Text("Type", style="grey62"), Text(str(col.type_name), style="grey62")]),
             VirtualRow(None, [Text("Editable", style="grey62"), (NO if col.read_only else YES)]),
@@ -177,6 +195,8 @@ class ColumnMetadataTable(VirtualTable):
             )
         if key == "name":
             return RowEdit(f"Rename {name}", name, self._rename)
+        if key == "references":
+            return self._references_edit()
         if key == "hidden":
             return RowEdit(f"Hide {name}?", "yes" if name in self.settings.hidden else "no",
                            lambda v: self._set_hidden(v == "yes"), YES_NO)
@@ -212,6 +232,57 @@ class ColumnMetadataTable(VirtualTable):
         self.changed = True
         return None
 
+    # ---- References: connection, then item, then column ----
+
+    def _references_edit(self):
+        if self.catalog is None:
+            return None
+        names = self.catalog.connections()
+        options = tuple(ColumnOption(n) for n in names) + (ColumnOption(NO_REFERENCE, "gray"),)
+        current = self.relation.target_connection if self.relation else NO_REFERENCE
+        return RowEdit(f"{self.column.name} holds values from which connection?",
+                       current, self._pick_connection, options)
+
+    def _pick_connection(self, connection):
+        if connection == NO_REFERENCE:
+            if self.relation:
+                relations.clear_relation(self.store.connection, self.item_name, self.column.name)
+                self.relation = None
+                self.changed = True
+            return None
+        try:
+            items = self.catalog.items(connection)
+        except ValueError as e:
+            return str(e)
+        if not items:
+            return f"{connection} has no tables or views"
+        current = (self.relation.target_item
+                   if self.relation and self.relation.target_connection == connection else items[0][0])
+        options = tuple(ColumnOption(i, "default" if t == "table" else "gray") for i, t in items)
+        return RowEdit(f"Which table or view in {connection}? (views in gray)", current,
+                       lambda item: self._pick_item(connection, item), options)
+
+    def _pick_item(self, connection, item):
+        try:
+            cols = self.catalog.columns(connection, item)
+        except ValueError as e:
+            return str(e)
+        if not cols:
+            return f"{item} has no columns"
+        same = self.relation and self.relation.target[:2] == (connection, item)
+        current = self.relation.target_column if same else cols[0].name  # keys sort first
+        options = tuple(ColumnOption(c.name, "yellow" if c.primary_key else "default") for c in cols)
+        return RowEdit(f"Which column of {item} do {self.column.name}'s values match? (keys in yellow)",
+                       current, lambda col: self._pick_column(connection, item, col), options)
+
+    def _pick_column(self, connection, item, column):
+        relation = relations.Relation(self.store.connection, self.item_name, self.column.name,
+                                      connection, item, column)
+        relations.set_relation(relation)
+        self.relation = relation
+        self.changed = True
+        return None
+
     def _rename(self, text):
         old, new = self.column.name, text.strip()
         if not new:
@@ -224,6 +295,7 @@ class ColumnMetadataTable(VirtualTable):
             computed.rename_binding(self.store.connection, self.item_name, old, new)
         except ValueError as e:
             return str(e)
+        relations.rename_column(self.store.connection, self.item_name, old, new)
         rename_column(self.settings, old, new)
         self._save()
         self.table_columns = [new if c == old else c for c in self.table_columns]

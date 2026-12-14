@@ -13,18 +13,23 @@ from rich.text import Text
 import computed
 
 # Header marks for where a column comes from (Column.source,
-# Column.primary_key), so a table mixing sources reads at a glance.
+# Column.primary_key) and what it points at (Column.references), so a table mixing sources reads at a glance.
 KEY_GLYPH = "🔑"
 COMPUTED_GLYPH = "⚡"
+REFERENCE_GLYPH = "🔗"
 
 
 def column_glyph(col) -> str:
-    """The header mark for `col`, or "". A computed column is never a key."""
+    """The header mark for `col`, or "". A computed column is never a key;
+    either kind can also reference another table (🔗, after the first)."""
+    glyph = ""
     if getattr(col, "source", None) == computed.SOURCE:
-        return COMPUTED_GLYPH
-    if getattr(col, "primary_key", False):
-        return KEY_GLYPH
-    return ""
+        glyph = COMPUTED_GLYPH
+    elif getattr(col, "primary_key", False):
+        glyph = KEY_GLYPH
+    if getattr(col, "references", None):
+        glyph += REFERENCE_GLYPH
+    return glyph
 
 
 def header_text(col) -> str:

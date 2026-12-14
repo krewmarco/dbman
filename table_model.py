@@ -21,14 +21,20 @@ import computed
 from view_settings import ViewSettings, apply_view_settings
 
 
-def source_table(columns, rows, source: str, bindings) -> tuple[list, list, list[str]]:
+def source_table(columns, rows, source: str, bindings, relations=None) -> tuple[list, list, list[str]]:
     """(columns, rows, errors): the provider's columns stamped with
-    `source` (the connection's name), then one column per computed binding.
-    See computed.apply_computed for how a broken binding degrades."""
+    `source` (the connection's name), then one column per computed binding,
+    and every column with a declared relation (`relations`, column name ->
+    relations.Relation) stamped with its target. See
+    computed.apply_computed for how a broken binding degrades."""
     columns = [c if c.source else replace(c, source=source) for c in columns]
-    if not bindings:
-        return columns, rows, []
-    return computed.apply_computed(columns, rows, bindings)
+    errors = []
+    if bindings:
+        columns, rows, errors = computed.apply_computed(columns, rows, bindings)
+    if relations:
+        columns = [replace(c, references=relations[c.name].target) if c.name in relations else c
+                   for c in columns]
+    return columns, rows, errors
 
 
 def pinned_columns(columns) -> list:

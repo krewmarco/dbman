@@ -48,6 +48,10 @@ class Column:
     # only knows its own columns, and the label matters once a table mixes
     # sources (computed columns now; cross-provider joins later).
     source: Optional[str] = None
+    # A declared relation (relations.py): this column holds values of
+    # (target_connection, target_item, target_column). Stamped by the UI
+    # alongside `source`, never by a provider - relations are dbman's.
+    references: Optional[tuple] = None
 
 
 @dataclass(frozen=True)
