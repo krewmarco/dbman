@@ -153,7 +153,9 @@ class ShortcutsScreen(ModalScreen):
                 " [bold]Shortcuts[/]\n\n"
                 " [bold]General[/]\n"
                 " q: Quit\n"
-                " tab: Cycle focus (Sidebar -> Main Area)\n"
+                " tab: Cycle focus (Sidebar -> Main Area; split: -> second pane)\n"
+                " w: Split: open a second table pane below (w again closes it). The\n"
+                "    sidebar opens items in whichever pane was focused last\n"
                 " shift+tab: Jump to next sidebar section\n"
                 " m: Cycle View / Form / Diagram mode\n"
                 " r: Reload current table/view from the database (also clears computed\n"
@@ -1327,6 +1329,14 @@ def _toggle_mode_ctx(app):
     return app.current_type != "plugin"
 
 
+def _toggle_split_ctx(app):
+    """'w' opens a second pane on a table/view (not from diagram mode, which
+    takes the whole screen), and always closes one."""
+    if len(app.panes) > 1:
+        return True
+    return app.mode in ("view", "form") and app.current_type in ("table", "view")
+
+
 def _unhide_column_ctx(app):
     """Column-select-mode-scoped, like hiding. Greys out (rather than hides)
     'Z' when there's nothing to unhide."""
@@ -1441,6 +1451,29 @@ class DbMan(App):
         border: double $accent;
     }
     /* Pinned key columns (table_model.arrange -> fixed_columns). */
+    #panes {
+        height: 1fr;
+    }
+    .pane {
+        height: 1fr;
+    }
+    /* Shown only while split: which item each pane holds, the active one
+       highlighted (DbMan._update_pane_labels). */
+    .pane-label {
+        display: none;
+        height: 1;
+        padding: 0 1;
+        background: $panel;
+        color: $text-muted;
+    }
+    .pane-label.split {
+        display: block;
+    }
+    .pane-label.active {
+        background: $accent;
+        color: $text;
+        text-style: bold;
+    }
     .pane-table > .datatable--fixed {
         background: $dbman-key-column-background;
     }
@@ -1493,6 +1526,7 @@ class DbMan(App):
         Binding("g", "scroll_home", "Home", show=False),
         Binding("G", "scroll_end", "End", show=False),
         Binding("tab", "switch_focus", "Sidebar/Main"),
+        Binding("w", "toggle_split", "Split"),
         Binding("shift+tab", "jump_section", "Jump Section"),
         Binding("m", "toggle_mode", "View/Form/Diag Mode", show=False),
         Binding("r", "reload", "Reload", show=False),
@@ -1559,6 +1593,7 @@ class DbMan(App):
         "add_column_left": _ctx(modes={"view", "form"}, select_modes={"column"}, item_types={"table", "view"}),
         "clear_filters": _clear_filters_ctx,
         "switch_connection": _switch_connection_ctx,
+        "toggle_split": _toggle_split_ctx,
     }
 
     def check_action(self, action, parameters):
@@ -1638,14 +1673,18 @@ class DbMan(App):
                 yield ListView(id="sidebar-list")
             pane = self.pane
             pane.switcher = ContentSwitcher(initial=TABLE, id="pane-0", classes="pane")
-            with pane.switcher:
-                pane.table = DataTable(id=TABLE, classes="pane-table")
-                pane.form = FormView(id=FORM)
-                pane.sql = Static("", id=SQL, classes="pane-sql")
-                yield pane.table
-                yield pane.form
-                yield pane.sql
-                yield DiagramView(self.provider, id=DIAGRAM)
+            pane.label = Static("", id="pane-label-0", classes="pane-label")
+            # More panes are mounted under this one by action_toggle_split.
+            with Vertical(id="panes"):
+                yield pane.label
+                with pane.switcher:
+                    pane.table = DataTable(id=TABLE, classes="pane-table")
+                    pane.form = FormView(id=FORM)
+                    pane.sql = Static("", id=SQL, classes="pane-sql")
+                    yield pane.table
+                    yield pane.form
+                    yield pane.sql
+                    yield DiagramView(self.provider, id=DIAGRAM)
         yield Footer()
 
     def on_mount(self):
@@ -1653,8 +1692,97 @@ class DbMan(App):
         self.query_one("#sidebar-list").focus()
 
     def on_descendant_focus(self, event) -> None:
+        # Focus moving into a pane makes it the active one: the pane the
+        # keys act on and the sidebar opens items into. Moving to the
+        # sidebar keeps the last pane active.
+        for pane in self.panes:
+            if pane is not self.pane and pane.owns(self.focused):
+                self._activate_pane(pane)
+                break
         # '/' and n/N change meaning with focus (sidebar vs table), so the
         # footer has to follow focus moves, not just mode/item changes.
+        self.refresh_bindings()
+
+    # ---- split panes ----
+
+    def _activate_pane(self, pane):
+        """Make `pane` the one self.<field> and the keys refer to. Pending
+        row moves in the pane being left are committed first: their
+        debounce timer would otherwise fire against the new pane."""
+        if pane is self.pane:
+            return
+        self._flush_row_order_sync()
+        self.pane = pane
+        if self.current_item:
+            self._highlight_sidebar_item(self.current_item, self.current_type)
+        self.update_title()
+        self.refresh_bindings()
+
+    def _flush_pane(self, pane):
+        """_flush_row_order_sync for a pane that may not be the active one."""
+        active, self.pane = self.pane, pane
+        try:
+            self._flush_row_order_sync()
+        finally:
+            self.pane = active
+
+    def _update_pane_labels(self):
+        split = len(self.panes) > 1
+        for pane in self.panes:
+            if pane.label is None:
+                continue
+            pane.label.set_class(split, "split")
+            pane.label.set_class(split and pane is self.pane, "active")
+            if split:
+                where = pane.current_item or "(nothing open - pick from the sidebar)"
+                filtered = f" · {len(pane.filters)} filter{'s' if len(pane.filters) != 1 else ''}" if pane.filters else ""
+                pane.label.update(f"{pane.index + 1} · {where} ({pane.mode.upper()}){filtered}")
+
+    async def action_toggle_split(self):
+        """'w': a second table pane under the first, opened on the same
+        item; the sidebar then opens items in whichever pane was focused
+        last, and tab cycles sidebar -> top -> bottom. 'w' again closes it.
+        Both panes read the same connection for now."""
+        if len(self.panes) > 1:
+            self._close_split()
+            return
+        first = self.pane
+        second = TablePane(
+            1, provider=first.provider, view_settings=first.view_settings,
+            lookup_plugin=first.lookup_plugin, select_mode=first.select_mode,
+            mode=first.mode if first.mode in ("view", "form") else "view",
+        )
+        second.table = DataTable(id=second.wid(TABLE), classes="pane-table")
+        second.form = FormView(id=second.wid(FORM))
+        second.sql = Static("", id=second.wid(SQL), classes="pane-sql")
+        second.switcher = ContentSwitcher(
+            second.table, second.form, second.sql,
+            initial=second.wid(TABLE), id=second.wid("pane"), classes="pane",
+        )
+        second.label = Static("", id=second.wid("pane-label"), classes="pane-label")
+        await self.query_one("#panes").mount(second.label, second.switcher)
+        self.panes.append(second)
+        self._flush_row_order_sync()
+        self.pane = second
+        self.load_item(first.current_item, first.current_type, should_focus=True)
+        self._update_pane_labels()
+
+    def _close_split(self):
+        """Close every pane but the first, committing their pending row
+        moves, and return to it."""
+        for pane in self.panes[1:]:
+            self._flush_pane(pane)
+        if self.pane is not self.panes[0]:
+            self.pane = self.panes[0]
+        for pane in self.panes[1:]:
+            pane.label.remove()
+            pane.switcher.remove()
+        self.panes = self.panes[:1]
+        self._update_pane_labels()
+        if self.current_item:
+            self._highlight_sidebar_item(self.current_item, self.current_type)
+        self.pane.focus_target(self.query_one("#diagram-view")).focus()
+        self.update_title()
         self.refresh_bindings()
 
     def on_app_focus(self):
@@ -1722,7 +1850,9 @@ class DbMan(App):
 
         # Flush/save the *old* connection's pending state while self.provider
         # and self.workspace_name still refer to it - same ordering as
-        # action_quit.
+        # action_quit. A second pane reads the old connection, so it goes.
+        if len(self.panes) > 1:
+            self._close_split()
         self._flush_row_order_sync()
         self._save_workspace_session()
 
@@ -1886,6 +2016,8 @@ class DbMan(App):
         return True
 
     async def action_quit(self) -> None:
+        if len(self.panes) > 1:
+            self._close_split()  # commits each pane's moves; the session is the first pane's
         self._flush_row_order_sync()
         self._save_workspace_session()
         await super().action_quit()
@@ -2193,29 +2325,25 @@ class DbMan(App):
             f"dbman - {self.current_item} ({self.mode.upper()})"
             f"{page_indicator}{select_indicator}{sort_indicator}{sample_indicator}{search_indicator}"
         )
+        self._update_pane_labels()
 
     def action_switch_focus(self):
-        if self.query_one("#sidebar").display:
-            if self.focused.id == "sidebar-list":
-                switcher = self.pane.switcher
-                if self.pane.role_of(switcher.current) == TABLE:
-                    self.pane.table.focus()
-                elif self.pane.role_of(switcher.current) == FORM:
-                    self.pane.form.focus()
-                elif self.pane.role_of(switcher.current) == SQL:
-                    self.pane.sql.focus()
-                elif self.pane.role_of(switcher.current) == DIAGRAM:
-                    self.query_one("#diagram-view").focus()
-            else:
-                self.query_one("#sidebar-list").focus()
-        else:
-            # Sidebar is hidden (Diagram mode)
-            # Default Textual focus cycling (Tab) will cycle through focusable widgets
-            # Since we consumed Tab with this action, we should manually cycle if needed
-            # or just do nothing and let Textual handle it if we remove the binding?
-            # But the binding is global. 
-            # If sidebar is hidden, we can just focus the next widget in the app.
+        """tab: sidebar -> first pane -> second pane (when split) ->
+        sidebar. In diagram mode the sidebar is hidden and tab just moves
+        focus along."""
+        if not self.query_one("#sidebar").display:
             self.app.focused.screen.focus_next()
+            return
+        diagram = self.query_one("#diagram-view")
+        if self.focused is not None and self.focused.id == "sidebar-list":
+            self.panes[0].focus_target(diagram).focus()
+            return
+        current = next((p for p in self.panes if p.owns(self.focused)), None)
+        later = self.panes[self.panes.index(current) + 1:] if current else []
+        if later:
+            later[0].focus_target(diagram).focus()
+        else:
+            self.query_one("#sidebar-list").focus()
 
     def action_jump_section(self):
         sidebar_list = self.query_one("#sidebar-list", ListView)
@@ -2243,7 +2371,8 @@ class DbMan(App):
         # by 'e' on the table/view itself - not built yet, so their
         # load_item branches stay but nothing in the cycle leads to them.
         modes = ["view", "form", "diagram"]
-        if not self.provider.capabilities.diagram:
+        if not self.provider.capabilities.diagram or len(self.panes) > 1:
+            # Diagram mode takes the whole screen, so not while split.
             modes = [m for m in modes if m != "diagram"]
         idx = modes.index(self.mode) if self.mode in modes else -1
         main_focused = self.focused is not None and self.focused.id != "sidebar-list"
@@ -2462,12 +2591,15 @@ class DbMan(App):
                 self.notify(f"Row order sync failed: {error}", severity="error")
             return
 
+        pane = self.pane
+
         def worker():
             error = call_provider()
             def finish():
                 if error:
                     self.notify(f"Row order sync failed: {error}", severity="error")
-                elif self.current_item == name and self.current_type == item_type:
+                elif (self.pane is pane and pane in self.panes
+                      and self.current_item == name and self.current_type == item_type):
                     # Reconcile with the backend's authoritative order - also
                     # self-heals if anything drifted (e.g. a stale row_key
                     # from a concurrent external edit).

@@ -100,6 +100,12 @@ class TablePane:
     table: Any = None
     form: Any = None
     sql: Any = None
+    label: Any = None  # the one-line header shown above each pane when split
+
+    def focus_target(self, diagram=None):
+        """The widget showing in this pane, to focus."""
+        role = self.role_of(self.switcher.current) if self.switcher else None
+        return {TABLE: self.table, FORM: self.form, SQL: self.sql, DIAGRAM: diagram}.get(role) or self.table
 
     def wid(self, role: str) -> str:
         """This pane's widget id for a role (TABLE, FORM, ...)."""
@@ -122,7 +128,7 @@ class TablePane:
         return False
 
 
-_NOT_STATE = {"index", "switcher", "table", "form", "sql"}
+_NOT_STATE = {"index", "switcher", "table", "form", "sql", "label"}
 PANE_STATE = tuple(f.name for f in fields(TablePane) if f.name not in _NOT_STATE)
 
 
