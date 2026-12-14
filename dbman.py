@@ -2,11 +2,11 @@
 import argparse
 import sys
 import traceback
-import webbrowser
 import math
 import random
 import csv
 import json
+from functools import partial
 import shutil
 import subprocess
 from sqlalchemy import text
@@ -37,6 +37,7 @@ from workspace import WorkspaceStore, ConnectionSession
 import computed
 import table_model
 import table_actions
+import browser
 from form_view import FieldEditor, FormField, FormView
 
 __version__ = "0.2.0"
@@ -576,7 +577,11 @@ class CellViewerScreen(ModalScreen):
         if not _is_url(self.value):
             self.notify("Nothing to open - this cell isn't a URL", severity="warning")
             return
-        webbrowser.open(self.value.strip())
+        try:
+            browser.open_url(self.value.strip())
+        except Exception as e:
+            self.notify(f"Could not open in browser: {e}", severity="error")
+            return
         self.notify("Opened in browser")
 
     def _scroll(self, method):
@@ -2094,7 +2099,12 @@ class DbMan(App):
                     # columns, themed by $dbman-key-column-background).
                     display_columns, display_rows, pinned = table_model.arrange(page_columns, page_rows, view_settings)
                     table_widget.fixed_columns = pinned
-                    column_widths = compute_column_widths(display_columns, display_rows, view_settings)
+                    # A tree column (Column.tree_parent) is drawn indented
+                    # under its parents. Only what's drawn: row_values and
+                    # everything reading them (copy, search, edit) keep the
+                    # plain value.
+                    shown_rows = table_model.indent_tree(page_columns, page_rows, display_columns, display_rows)
+                    column_widths = compute_column_widths(display_columns, shown_rows, view_settings)
                     self.column_widths = column_widths
                     # What each column *would* be without its override, so
                     # ColumnMetadataTable can show "auto (25)". The old
@@ -2102,16 +2112,16 @@ class DbMan(App):
                     # already has the override folded in - so it reported
                     # the override back as the auto width.
                     self.auto_column_widths = compute_column_widths(
-                        display_columns, display_rows, ViewSettings()
+                        display_columns, shown_rows, ViewSettings()
                     )
                     # Likewise "fit (87)": the width each column would get
                     # sized to its longest loaded value.
                     self.fit_column_widths = compute_column_widths(
-                        display_columns, display_rows,
+                        display_columns, shown_rows,
                         ViewSettings(fit=[c.name for c in display_columns]),
                     )
                     self.columns_by_name = {c.name: c for c in display_columns}
-                    rendered_rows = truncate_rows(display_columns, display_rows, column_widths)
+                    rendered_rows = truncate_rows(display_columns, shown_rows, column_widths)
                     # Paint enum-valued cells in their option colors. Must
                     # follow truncation - see cell_render.stylize_row.
                     no_color = set(view_settings.no_color)
@@ -2952,6 +2962,52 @@ class DbMan(App):
                 "Spot-check a random N or N% of the rows the current filters match",
                 self.action_sample_rows,
             )
+        if screen is self.screen_stack[0] and self._can_run_row_action():
+            if self.provider.supports_dev_servers(self.current_item, self.current_type):
+                for title, help_text, action in (
+                    ("start dev server", "Run the cursor row's worktree on its pinned port, else a free one", table_actions.start_dev_server),
+                    ("stop dev server", "Stop the cursor row's dev server (its whole process group)", table_actions.stop_dev_server),
+                    ("show server log", "The last lines of the cursor row's dev server log", table_actions.show_server_log),
+                    ("pin dev server port", "Always run the cursor row's branch on one port", table_actions.pin_dev_server_port),
+                ):
+                    yield SystemCommand(f"dbman: {title}", help_text, partial(self._run_table_action, action))
+            if hasattr(self.provider, "pr_url"):
+                yield SystemCommand(
+                    "dbman: open PR", "Open the cursor row's pull request in the browser",
+                    partial(self._run_table_action, table_actions.open_pr),
+                )
+
+    def _can_run_row_action(self):
+        return (
+            self.mode in ("view", "form") and self.current_item
+            and self.current_type in ("table", "view")
+        )
+
+    def _run_table_action(self, action):
+        """Run a row action from the palette. Not exclusive, unlike
+        sampling: a dev server can take a minute to come up, and starting a
+        second one meanwhile shouldn't cancel the first's wait."""
+        ctx = table_actions.TableContext(self)
+        self.run_worker(action(ctx), group="row-action")
+
+    def cursor_row_key(self):
+        """The provider RowKey under the grid's cursor - the record in Form
+        mode too, since the form is the grid's cursor row. Read from the
+        main screen, so it works while the command palette is still up."""
+        try:
+            table = self.screen_stack[0].query_one("#data-table", DataTable)
+        except Exception:
+            return None
+        if not table.row_count:
+            return None
+        row_id = list(table.rows.values())[table.cursor_coordinate.row].key.value
+        return self.row_keys.get(row_id)
+
+    def show_text(self, title, text):
+        """A read-only page of text (a server log), scrolled to the end."""
+        screen = CellViewerScreen(title, text, editable=False)
+        self.push_screen(screen)
+        self.call_after_refresh(lambda: screen.query_one("#cell-viewer-scroll").scroll_end(animate=False))
 
     def action_sample_rows(self):
         if not self._can_sample():
@@ -3286,7 +3342,7 @@ class DbMan(App):
             return
         try:
             url = self.provider.get_row_url(self.current_item, self.current_type, row_key)
-            webbrowser.open(url)
+            browser.open_url(url)
             self.notify("Opened in browser")
         except Exception as e:
             self.notify(f"Could not open in browser: {e}", severity="error")
@@ -3318,7 +3374,11 @@ class DbMan(App):
             self.notify(f"Cannot open this row: {e}", severity="error")
             return
         if target.kind == "url":
-            webbrowser.open(target.value)
+            try:
+                browser.open_url(target.value)
+            except Exception as e:
+                self.notify(f"Could not open in browser: {e}", severity="error")
+                return
             self.notify("Opened in browser")
         elif target.kind == "connection":
             if self.workspace is None:
@@ -3809,7 +3869,11 @@ class DbMan(App):
 
     def form_open(self, field):
         if _is_url(field.value):
-            webbrowser.open(field.value.strip())
+            try:
+                browser.open_url(field.value.strip())
+            except Exception as e:
+                self.notify(f"Could not open in browser: {e}", severity="error")
+                return
             self.notify("Opened in browser")
         elif self._form_row_opens():
             self._open_row_key(self.row_keys.get(self._form_row_id()))

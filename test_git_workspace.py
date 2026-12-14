@@ -13,11 +13,16 @@ import time
 import unittest
 from unittest import mock
 
+from pathlib import Path
+
+from meta_db import MetaDb
 from providers.base import RowKey
 from providers.git_workspace_provider import (
-    Branch, GitWorkspaceProvider, PullRequest, derive_state, parse_github_remote,
-    parse_worktrees, pick_pr,
+    Branch, GitWorkspaceProvider, PullRequest, count_blocked, derive_state, infer_parents,
+    parse_github_remote, parse_worktrees, pick_pr, tree_order,
 )
+from providers.base import Column
+from table_model import indent_tree, tree_depths, tree_prefixes
 
 DAY = 86400
 _REAL_FETCH_PRS = GitWorkspaceProvider._fetch_prs
@@ -133,8 +138,10 @@ class FixtureRepoTest(unittest.TestCase):
         cls.patcher = mock.patch.object(GitWorkspaceProvider, "_fetch_prs", return_value=prs)
         cls.patcher.start()
         # Connecting through a worktree finds the same root.
-        cls.p = GitWorkspaceProvider(f"worktrees://{wt}")
-        cls.rows = {r[0]: r for r in cls.p.get_page("work", "table", {}, None, 500).rows}
+        cls.p = GitWorkspaceProvider(f"worktrees://{wt}", "fixture", meta=MetaDb(Path(base)))
+        page = cls.p.get_page("work", "table", {}, None, 500)
+        cls.names = [c.name for c in page.columns]
+        cls.rows = {r[0]: r for r in page.rows}
         cls.views = {v: {r[0] for r in cls.p.get_page(v, "view", {}, None, 500).rows}
                      for v in cls.p.list_views()}
 
@@ -145,8 +152,7 @@ class FixtureRepoTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def col(self, branch, column):
-        names = ["branch", "worktree", "pr", "pr_state", "ahead", "behind", "dirty", "updated", "state"]
-        return self.rows[branch][names.index(column)]
+        return self.rows[branch][self.names.index(column)]
 
     def test_root_and_base(self):
         self.assertEqual(os.path.realpath(self.p.root), os.path.realpath(self.repo))
@@ -182,6 +188,7 @@ class FixtureRepoTest(unittest.TestCase):
         self.assertEqual(self.views["merged_cleanup"], {"merged-squash"})
         self.assertEqual(self.views["in_progress"],
                          {"feature/wt", "pushed-no-pr", "old-local", "remote-pr"})
+        self.assertEqual(self.views["running"], set())
 
     def test_row_keys_and_open(self):
         page = self.p.get_page("with_worktree", "view", {}, None, 500)
@@ -199,6 +206,96 @@ class FixtureRepoTest(unittest.TestCase):
     def test_no_github_remote_means_no_prs(self):
         self.assertIsNone(self.p.github)
         self.assertEqual(_REAL_FETCH_PRS(self.p), {})
+
+
+def _b(name, tip, *commits, updated=0):
+    """A branch whose commits ahead of the base are its tip plus `commits`."""
+    return Branch(name=name, tip=tip, commits=frozenset((tip, *commits)), updated=updated)
+
+
+class StackInferenceTest(unittest.TestCase):
+
+    def test_git_ancestry(self):
+        branches = [Branch(name="main", tip="m", commits=frozenset()),
+                    _b("a", "a1"), _b("b", "b1", "a1"), _b("c", "c1", "b1", "a1"),
+                    _b("side", "s1"), _b("twin", "a1")]
+        parents = infer_parents(branches, {}, "main")
+        # c's nearest ancestor is b (more commits of its own than a); a and
+        # twin share a tip, so neither is built on the other.
+        self.assertEqual(parents, {"a": "", "b": "a", "c": "b", "side": "", "twin": ""})
+
+    def test_open_pr_base_wins(self):
+        branches = [_b("a", "a1"), _b("b", "b1", "a1"), _b("x", "x1")]
+        prs = {"b": PullRequest(2, "open", "u", base="x"), "x": PullRequest(3, "draft", "u", base="main"),
+               "a": PullRequest(1, "merged", "u", base="zzz")}
+        self.assertEqual(infer_parents(branches, prs, "main"), {"a": "", "b": "x", "x": ""})
+
+    def test_pr_cycle_is_cut(self):
+        prs = {"a": PullRequest(1, "open", "u", base="b"), "b": PullRequest(2, "open", "u", base="a")}
+        parents = infer_parents([_b("a", "a1"), _b("b", "b1")], prs, "main")
+        self.assertEqual(sorted(parents.values()), ["", "a"])
+
+    def test_tree_order_and_blocks(self):
+        parents = {"a": "", "b": "a", "c": "b", "d": "a", "e": "", "f": "gone"}
+        names = ["e", "d", "main", "c", "b", "a", "f"]  # newest first
+        self.assertEqual(tree_order(names, parents, "main"), ["main", "e", "a", "d", "b", "c", "f"])
+        blocks = count_blocked(parents, done={"d"})
+        self.assertEqual((blocks["a"], blocks["b"], blocks["c"], blocks["e"]), (2, 1, 0, 0))
+
+
+class TreeIndentTest(unittest.TestCase):
+
+    def test_depths_follow_row_order(self):
+        self.assertEqual(tree_depths(["main", "a", "b", "c", "d", "e"], ["", "", "a", "b", "a", ""]),
+                         [0, 0, 1, 2, 1, 0])
+        # Sorted apart from its parent, a child is flat, not misdrawn.
+        self.assertEqual(tree_depths(["b", "a", "e"], ["a", "", ""]), [0, 0, 0])
+
+    def test_prefixes(self):
+        self.assertEqual(tree_prefixes([0, 1, 2, 1, 2, 0]),
+                         ["", "├─ ", "│  └─ ", "└─ ", "   └─ ", ""])
+
+    def test_indent_tree_uses_hidden_parent(self):
+        columns = [Column("branch", "TEXT", tree_parent="parent"), Column("parent", "TEXT")]
+        rows = [["a", ""], ["b", "a"]]
+        shown = indent_tree(columns, rows, columns[:1], [["a"], ["b"]])
+        self.assertEqual(shown, [["a"], ["└─ b"]])
+        self.assertEqual(rows, [["a", ""], ["b", "a"]])  # untouched
+
+
+class StackedFixtureTest(unittest.TestCase):
+    """main <- s1 <- s2 <- s3, plus s2b also on s2, and solo on main."""
+
+    def test_stack_in_the_table(self):
+        with tempfile.TemporaryDirectory() as base:
+            repo = os.path.join(base, "repo")
+            git(base, "init", "-b", "main", repo)
+            commit(repo, "readme")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            for name, frm in (("s1", "main"), ("s2", "s1"), ("s3", "s2"), ("s2b", "s2"), ("solo", "main")):
+                git(repo, "checkout", "-q", "-b", name, frm)
+                commit(repo, name)
+            git(repo, "checkout", "-q", "main")
+            with mock.patch.object(GitWorkspaceProvider, "_fetch_prs", return_value={}):
+                p = GitWorkspaceProvider(f"worktrees://{repo}", "stack", meta=MetaDb(Path(base)))
+                try:
+                    page = p.get_page("work", "table", {}, None, 500)
+                    stacked = {r[0] for r in p.get_page("stacked", "view", {}, None, 500).rows}
+                finally:
+                    p.engine.dispose()
+        names = [c.name for c in page.columns]
+        rows = [dict(zip(names, r)) for r in page.rows]
+        self.assertEqual({r["branch"]: r["parent"] for r in rows},
+                         {"main": "", "s1": "", "s2": "s1", "s3": "s2", "s2b": "s2", "solo": ""})
+        order = [r["branch"] for r in rows]
+        self.assertEqual(order[0], "main")
+        i = order.index("s1")
+        self.assertEqual(order[i:i + 2], ["s1", "s2"])
+        self.assertEqual(set(order[i + 2:i + 4]), {"s3", "s2b"})
+        blocks = {r["branch"]: r["blocks"] for r in rows}
+        self.assertEqual((blocks["s1"], blocks["s2"], blocks["s3"], blocks["solo"]), (3, 2, 0, 0))
+        self.assertEqual(stacked, {"s1", "s2", "s3", "s2b"})
+        self.assertEqual(next(c for c in page.columns if c.name == "branch").tree_parent, "parent")
 
 
 if __name__ == "__main__":

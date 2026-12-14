@@ -48,6 +48,12 @@ class Column:
     # only knows its own columns, and the label matters once a table mixes
     # sources (computed columns now; cross-provider joins later).
     source: Optional[str] = None
+    # This column's values form a tree: `tree_parent` names the column that
+    # holds each row's parent (a value of this column, or empty for a root).
+    # The grid then indents each value under its parent (table_model.
+    # indent_tree) wherever the rows come in depth-first order - a display
+    # prefix only, never part of the value. GitWorkspaceProvider's branches.
+    tree_parent: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +236,17 @@ class Provider(ABC):
         """Where opening this row leads. Raises (with a readable message)
         when this particular row can't be opened."""
         return RowTarget("url", self.get_row_url(name, item_type, row_key))
+
+    def supports_dev_servers(self, name: str, item_type: str) -> bool:
+        """Whether rows of this item can run a dev server (dev_servers.py),
+        offered from the command palette. Cheap, no I/O. A precursor of
+        issue #25's hooks: today only GitWorkspaceProvider says yes."""
+        return False
+
+    def dev_server_target(self, name: str, item_type: str, row_key: RowKey):
+        """The dev_servers.Target (connection, worktree, branch) for this
+        row. Raises with a readable reason when the row has none."""
+        raise NotImplementedError
 
     def update_row_json(
         self, name: str, item_type: str, row_key: RowKey, new_json_text: str

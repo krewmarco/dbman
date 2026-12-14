@@ -26,10 +26,10 @@ DB_FILENAME = "dbman.sqlite"
 LEGACY_WORKSPACE = "dbman.json"
 LEGACY_SETTINGS_DIR = ".dbman"
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 9
 CONFIG_TABLES = (
     "connections", "sessions", "item_settings", "column_settings", "workspace", "csv_directories",
-    "computed_columns",
+    "computed_columns", "dev_server_settings", "dev_servers", "dev_server_branches",
 )
 
 # The whole schema, and the one place it lives. Browsing dbman.sqlite shows
@@ -99,10 +99,15 @@ CREATE TABLE IF NOT EXISTS column_settings (
 -- Exactly one row. A typed column rather than a key/value table so the
 -- last-used connection is a real relation: a rename follows it, and
 -- deleting that connection clears it instead of leaving a dangling name.
+-- browser / browser_window (v8) say how urls are opened, and
+-- browser_window_id is the Chrome window dbman owns (see browser.py).
 CREATE TABLE IF NOT EXISTS workspace (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_connection TEXT
-        REFERENCES connections (name) ON DELETE SET NULL ON UPDATE CASCADE
+        REFERENCES connections (name) ON DELETE SET NULL ON UPDATE CASCADE,
+    browser TEXT,
+    browser_window TEXT,
+    browser_window_id TEXT
 );
 -- The directories a csv:// connection shows the .csv files of (v4). dbman
 -- config, edited by browsing this file - so, like `connections`, every
@@ -131,6 +136,51 @@ CREATE TABLE IF NOT EXISTS computed_columns (
     column_name TEXT,
     expression TEXT,
     UNIQUE (connection, item, column_name)
+);
+-- How a connection's dev servers are run (v7, see dev_servers.py). An
+-- empty serve_command turns them off; "{port}" in it is the picked port
+-- (also passed as $PORT). exclude_ports is a comma-separated list.
+CREATE TABLE IF NOT EXISTS dev_server_settings (
+    connection TEXT PRIMARY KEY
+        REFERENCES connections (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    serve_command TEXT,
+    install_command TEXT,
+    port_base INTEGER DEFAULT 5174,
+    exclude_ports TEXT DEFAULT '5173',
+    open_path TEXT,
+    ready_timeout INTEGER DEFAULT 60
+);
+-- Per-branch overrides of dev_server_settings (v9). `port` pins the
+-- branch to one port - used exactly or not at all, since a browser's
+-- stored data belongs to its origin - and keeps it out of every other
+-- branch's pick. An empty `serve_command` falls back to the connection's.
+-- Every column may be NULL so `a` adds a blank row to fill in.
+CREATE TABLE IF NOT EXISTS dev_server_branches (
+    id INTEGER PRIMARY KEY,
+    connection TEXT
+        REFERENCES connections (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    branch TEXT,
+    port INTEGER,
+    serve_command TEXT,
+    UNIQUE (connection, branch)
+);
+-- Every dev server dbman started, one per worktree (v7). Maintained by
+-- dev_servers.py, so read-only when browsed. Deleting a connection keeps
+-- its rows (SET NULL): forgetting a server that's still running would
+-- leave a process nobody can see.
+CREATE TABLE IF NOT EXISTS dev_servers (
+    worktree_path TEXT PRIMARY KEY,
+    connection TEXT
+        REFERENCES connections (name) ON DELETE SET NULL ON UPDATE CASCADE,
+    branch TEXT,
+    port INTEGER,
+    pid INTEGER,
+    pgid INTEGER,
+    url TEXT,
+    command TEXT,
+    log_path TEXT,
+    started_at TEXT,
+    status TEXT
 );
 """
 # Orphaned settings exist in the wild (a `.dbman/<uuid>.json` written before
@@ -232,6 +282,15 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
             version = 5
         if version == 5:
             _upgrade_v5(conn)
+            version = 6
+        if version == 6:
+            _upgrade_v6(conn)
+            version = 7
+        if version == 7:
+            _upgrade_v7(conn)
+            version = 8
+        if version == 8:
+            _upgrade_v8(conn)
         if _missing_tables(conn):
             _restore_tables(conn)
     conn.execute("PRAGMA foreign_keys = ON")
@@ -386,6 +445,35 @@ def _upgrade_v5(conn: sqlite3.Connection) -> None:
                 " WHERE expression LIKE '%:%' AND expression NOT LIKE '%(%'"
             )
         conn.execute("PRAGMA user_version = 6")
+
+
+def _upgrade_v6(conn: sqlite3.Connection) -> None:
+    """v7 adds dev_server_settings and dev_servers, the same way v4 added
+    csv_directories."""
+    with _transaction(conn):
+        _execute_ddl(conn, CHILD_DDL)
+        conn.execute("PRAGMA user_version = 7")
+
+
+_V8_WORKSPACE_COLUMNS = ("browser", "browser_window", "browser_window_id")
+
+
+def _upgrade_v7(conn: sqlite3.Connection) -> None:
+    """v8 adds the browser settings to `workspace` (see browser.py). Plain
+    nullable columns, so ALTER TABLE is enough - no rebuild."""
+    with _transaction(conn):
+        present = {row[1] for row in conn.execute("PRAGMA table_info(workspace)")}
+        for column in _V8_WORKSPACE_COLUMNS:
+            if column not in present:
+                conn.execute(f"ALTER TABLE workspace ADD COLUMN {column} TEXT")
+        conn.execute("PRAGMA user_version = 8")
+
+
+def _upgrade_v8(conn: sqlite3.Connection) -> None:
+    """v9 adds dev_server_branches, the same way v4 added csv_directories."""
+    with _transaction(conn):
+        _execute_ddl(conn, CHILD_DDL)
+        conn.execute("PRAGMA user_version = 9")
 
 
 def migrate_legacy(base_dir: Path) -> bool:
