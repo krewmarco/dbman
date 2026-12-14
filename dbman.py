@@ -26,6 +26,7 @@ from rich.text import Text
 from plugins.lookup import LookupPlugin, LookupSelectScreen, LookupConfigScreen
 from providers import create_provider
 import relations
+from pane import DIAGRAM, FORM, SQL, TABLE, TablePane, delegate_pane_state
 from view_settings import (
     ViewSettings, ViewSettingsStore, derive_db_name,
     compute_column_widths, forget_column, truncate_rows,
@@ -1396,6 +1397,7 @@ def _switch_connection_ctx(app):
     return True if len(app.workspace.list_connections()) > 1 else None
 
 
+@delegate_pane_state
 class DbMan(App):
     """A vim-like database browser powered by SQLAlchemy."""
 
@@ -1439,10 +1441,10 @@ class DbMan(App):
         border: double $accent;
     }
     /* Pinned key columns (table_model.arrange -> fixed_columns). */
-    #data-table > .datatable--fixed {
+    .pane-table > .datatable--fixed {
         background: $dbman-key-column-background;
     }
-    #sql-view, #diagram-view {
+    .pane-sql, #diagram-view {
         height: 1fr;
         padding: 1 2;
         background: $surface;
@@ -1450,7 +1452,7 @@ class DbMan(App):
         overflow-x: scroll;
         overflow-y: scroll;
     }
-    #sql-view:focus, #diagram-view:focus {
+    .pane-sql:focus, #diagram-view:focus {
         border: double $accent;
     }
     TableDiagram {
@@ -1573,67 +1575,18 @@ class DbMan(App):
         # Other connections' providers, opened while picking a relation's
         # target (see _relation_catalog).
         self._relation_providers = {}
-        self.current_item = None
-        self.current_type = None
-        self.rows_editable = False
-        self.row_keys = {}
-        self.raw_docs = {}
-        self.row_values = {}
-        self.column_widths = {}
+        # Everything about an open table (item, modes, filters, rows,
+        # paging, provider, ...) lives on its TablePane; self.<field> reads
+        # and writes the active one (see pane.py).
+        self.panes = [TablePane(0)]
+        self.pane = self.panes[0]
         self._sidebar_rows = []  # see _rebuild_sidebar/_highlight_sidebar_item
         self._sidebar_rebuilding = False
         self._sidebar_rebuild_id = 0
-        # name -> provider Column for the page on screen. The DataTable
-        # only carries column name strings, but action_edit_cell and
-        # action_filter_column need the column's options/read_only, and
-        # re-reading the schema is a network call for Notion.
-        self.columns_by_name = {}
-        # Every column of dbman's table for the page on screen, hidden ones
-        # included (columns_by_name has only the displayed ones) - what a
-        # new computed column's name and expression are checked against.
-        self.table_columns = []
-        self.mode = "view"
-        self.select_mode = "field"
-        self.filters = {}
-        # A spot-check sample (table_actions.sample_rows): its picks live in
-        # self.filters like any filter; this says which entry is the sample
-        # - see active_sample.
-        self.sample = None
-        self.sort = []  # [(column_name, "asc" | "desc")] - single-column for now, see action_sort_column
-        # '/' search over the loaded page. search_cells is every matching
-        # cell (what gets highlighted); search_matches is the subset the
-        # cursor steps through, which differs by select mode.
-        self.search_term = None
-        self.search_cells = []
-        self.search_matches = []
-        self.search_index = 0
         # '/' with the sidebar focused: a name search over its objects. Only
         # the term is kept - matches are recomputed against _sidebar_rows on
         # each step, so a sidebar rebuild can't leave stale row indices.
         self.sidebar_search_term = None
-        self.page_size = 500
-        self.page_cursor = None
-        self.page_history = []
-        self.page_has_more = False
-        self._next_cursor = None
-        # Row-reorder batching (capabilities.reorder_row - see
-        # action_move_row): self.row_order/rendered_rows mirror the
-        # DataTable's current row sequence so J/K can reorder it locally and
-        # redraw instantly, without a network round trip per keystroke. Once
-        # the local order settles (_ROW_ORDER_SYNC_DELAY of no further
-        # moves), the touched rows' new sequence is sent to
-        # provider.reorder_rows in one batch call, in a background thread,
-        # so a burst of J/K presses feels instant and only pays the network
-        # cost once.
-        self.row_order = []
-        self.rendered_rows = {}
-        self._row_order_dirty = False
-        self._row_order_sync_target = None
-        self._row_order_timer = None
-        # Set when form mode saves a field in place (form_commit), which
-        # updates row_values but not the grid: leaving the form must then
-        # reload rather than just swap back (see action_toggle_mode).
-        self._form_saved = False
         try:
             self.provider = create_provider(db_url, self.workspace_name or derive_db_name(db_url))
             self.lookup_plugin = (
@@ -1683,11 +1636,16 @@ class DbMan(App):
         with Horizontal():
             with Vertical(id="sidebar"):
                 yield ListView(id="sidebar-list")
-            with ContentSwitcher(initial="data-table"):
-                yield DataTable(id="data-table")
-                yield FormView(id="form-view")
-                yield Static("", id="sql-view")
-                yield DiagramView(self.provider, id="diagram-view")
+            pane = self.pane
+            pane.switcher = ContentSwitcher(initial=TABLE, id="pane-0", classes="pane")
+            with pane.switcher:
+                pane.table = DataTable(id=TABLE, classes="pane-table")
+                pane.form = FormView(id=FORM)
+                pane.sql = Static("", id=SQL, classes="pane-sql")
+                yield pane.table
+                yield pane.form
+                yield pane.sql
+                yield DiagramView(self.provider, id=DIAGRAM)
         yield Footer()
 
     def on_mount(self):
@@ -1918,7 +1876,7 @@ class DbMan(App):
 
         if session.cursor_row is not None and session.cursor_column is not None:
             try:
-                self.query_one("#data-table", DataTable).move_cursor(
+                self.pane.table.move_cursor(
                     row=session.cursor_row, column=session.cursor_column
                 )
             except Exception:
@@ -1938,7 +1896,7 @@ class DbMan(App):
         cursor_row = cursor_col = None
         if self.mode in ("view", "form"):
             try:
-                coord = self.query_one("#data-table", DataTable).cursor_coordinate
+                coord = self.pane.table.cursor_coordinate
                 cursor_row, cursor_col = coord.row, coord.column
             except Exception:
                 pass
@@ -1992,28 +1950,28 @@ class DbMan(App):
         saved_coord = None
         if self.current_item == name:
             try:
-                saved_coord = self.query_one("#data-table").cursor_coordinate
+                saved_coord = self.pane.table.cursor_coordinate
             except:
                 pass
 
         self.current_item = name
         self.current_type = item_type
         self._form_saved = False  # everything below is read afresh
-        table_widget = self.query_one("#data-table", DataTable)
-        sql_widget = self.query_one("#sql-view", Static)
+        table_widget = self.pane.table
+        sql_widget = self.pane.sql
         diag_widget = self.query_one("#diagram-view", DiagramView)
-        switcher = self.query_one(ContentSwitcher)
+        switcher = self.pane.switcher
         sidebar = self.query_one("#sidebar")
         
         if self.mode == "diagram":
             sidebar.display = False
-            switcher.current = "diagram-view"
+            switcher.current = self.pane.wid(DIAGRAM)
             diag_widget.refresh_diagram()
             if should_focus:
                 diag_widget.focus()
         elif self.mode in ["view", "form", "schema"] or item_type == "plugin":
             sidebar.display = True
-            switcher.current = "data-table"
+            switcher.current = self.pane.wid(TABLE)
             # A full rebuild is about to replace this table's rows - commit
             # any not-yet-synced local reorder now rather than let it be
             # silently discarded (or, worse, later replayed by a stale
@@ -2179,16 +2137,16 @@ class DbMan(App):
                 except:
                     pass
             if self.mode == "form" and item_type != "plugin":
-                switcher.current = "form-view"
+                switcher.current = self.pane.wid(FORM)
                 self._render_form()
                 if should_focus:
-                    self.query_one("#form-view", FormView).focus()
+                    self.pane.form.focus()
             elif should_focus:
                 table_widget.focus()
         else:
             # SQL mode
             sidebar.display = True
-            switcher.current = "sql-view"
+            switcher.current = self.pane.wid(SQL)
             sql_text = self.provider.get_definition(name, item_type)
             sql_widget.update(sql_text)
             if should_focus:
@@ -2209,7 +2167,7 @@ class DbMan(App):
     def update_title(self):
         page_indicator = ""
         if self.mode == "form":
-            table = self.query_one("#data-table", DataTable)
+            table = self.pane.table
             if table.row_count:
                 page_indicator = f" [record {table.cursor_row + 1}/{table.row_count}]"
         if self.mode in ("view", "form"):
@@ -2239,14 +2197,14 @@ class DbMan(App):
     def action_switch_focus(self):
         if self.query_one("#sidebar").display:
             if self.focused.id == "sidebar-list":
-                switcher = self.query_one(ContentSwitcher)
-                if switcher.current == "data-table":
-                    self.query_one("#data-table").focus()
-                elif switcher.current == "form-view":
-                    self.query_one("#form-view").focus()
-                elif switcher.current == "sql-view":
-                    self.query_one("#sql-view").focus()
-                elif switcher.current == "diagram-view":
+                switcher = self.pane.switcher
+                if self.pane.role_of(switcher.current) == TABLE:
+                    self.pane.table.focus()
+                elif self.pane.role_of(switcher.current) == FORM:
+                    self.pane.form.focus()
+                elif self.pane.role_of(switcher.current) == SQL:
+                    self.pane.sql.focus()
+                elif self.pane.role_of(switcher.current) == DIAGRAM:
                     self.query_one("#diagram-view").focus()
             else:
                 self.query_one("#sidebar-list").focus()
@@ -2306,16 +2264,16 @@ class DbMan(App):
         """View <-> Form without a reload. The form renders the grid's
         cursor row from row_values, and the grid is untouched behind it, so
         either one is already current."""
-        switcher = self.query_one(ContentSwitcher)
+        switcher = self.pane.switcher
         if self.mode == "form":
-            switcher.current = "form-view"
+            switcher.current = self.pane.wid(FORM)
             self._render_form()
             if should_focus:
-                self.query_one("#form-view", FormView).focus()
+                self.pane.form.focus()
         else:
-            switcher.current = "data-table"
+            switcher.current = self.pane.wid(TABLE)
             if should_focus:
-                self.query_one("#data-table", DataTable).focus()
+                self.pane.table.focus()
         self.update_title()
         self.refresh_bindings()
 
@@ -2338,7 +2296,7 @@ class DbMan(App):
         self.select_mode = self.SELECT_MODES[(idx + 1) % len(self.SELECT_MODES)]
         table.cursor_type = self._cursor_type_for_select_mode()
         if self.mode == "form":
-            self.query_one("#form-view", FormView).refresh_marks()
+            self.pane.form.refresh_marks()
         if self.search_term:
             self.search_index = 0
             self._refresh_search(move_cursor=False)
@@ -2381,10 +2339,10 @@ class DbMan(App):
         settings.order = columns
         self.view_settings.save(self.current_item, settings)
         self.load_item(self.current_item, self.current_type)
-        self.query_one("#data-table", DataTable).move_cursor(row=coord.row, column=new_idx)
+        self.pane.table.move_cursor(row=coord.row, column=new_idx)
         if self.mode == "form":
             # The reload kept the field cursor's position, not its field.
-            self.query_one("#form-view", FormView).select_field(columns[new_idx])
+            self.pane.form.select_field(columns[new_idx])
 
     # Quiet period after the last J/K before a settled burst of local moves
     # is sent to the provider as one batch - long enough that repeated
@@ -2645,7 +2603,7 @@ class DbMan(App):
         legible; that's deliberate, the cell is selected and 'e' shows it
         in full, and the alternative is a search that can't find what's
         demonstrably there."""
-        table = self.query_one("#data-table", DataTable)
+        table = self.pane.table
         if not self.search_term or not table.columns:
             return [], []
         names = [c.key.value for c in table.ordered_columns]
@@ -2677,7 +2635,7 @@ class DbMan(App):
         self.rendered_rows, which holds what load_item actually drew -
         including option colors, which the highlight sits on top of rather
         than replacing."""
-        table = self.query_one("#data-table", DataTable)
+        table = self.pane.table
         for coord in self.search_cells:
             if coord.row >= len(self.row_order):
                 continue
@@ -2704,7 +2662,7 @@ class DbMan(App):
         self.refresh_bindings()
 
     def _goto_match(self, index):
-        table = self.query_one("#data-table", DataTable)
+        table = self.pane.table
         coord = self.search_matches[index]
         # In column mode the row is whatever the cursor was already on -
         # searching for a column shouldn't also move you down the table.
@@ -2715,7 +2673,7 @@ class DbMan(App):
             # The form shows the grid's cursor row; put its field cursor on
             # the matching field (in row mode, ready for switching back).
             self._render_form()
-            self.query_one("#form-view", FormView).select_field(
+            self.pane.form.select_field(
                 table.ordered_columns[coord.column].key.value
             )
 
@@ -3158,7 +3116,7 @@ class DbMan(App):
             # Field mode's editors are the form's own (in place, or
             # form_edit_other); FormView.action_edit only comes here for
             # the other two modes.
-            self.query_one("#form-view", FormView).action_edit()
+            self.pane.form.action_edit()
             return
 
         if grid.row_count == 0:
@@ -3499,7 +3457,7 @@ class DbMan(App):
             if not ok:
                 return
             self.load_item(item, item_type)
-            table = self.query_one("#data-table", DataTable)
+            table = self.pane.table
             keys = [c.key.value for c in table.ordered_columns]
             added = [k for k in keys if k not in taken]
             if added:
@@ -3582,7 +3540,7 @@ class DbMan(App):
         # sort anywhere, or not be on this page at all, in which case the
         # cursor stays put.
         if key_str in self.row_order:
-            table_widget = self.query_one("#data-table", DataTable)
+            table_widget = self.pane.table
             table_widget.move_cursor(row=self.row_order.index(key_str))
             if self.mode == "form":
                 self._render_form()
@@ -3688,7 +3646,7 @@ class DbMan(App):
     # and leaving the form leaves the grid on the same row.
 
     def _form_row_id(self):
-        table = self.query_one("#data-table", DataTable)
+        table = self.pane.table
         if not table.row_count or table.cursor_row >= len(self.row_order):
             return None
         return self.row_order[table.cursor_row]
@@ -3703,7 +3661,7 @@ class DbMan(App):
         if self.mode == "form":
             if not isinstance(self.focused, (FormView, FieldEditor)):
                 return None
-            table = self.query_one("#data-table", DataTable)
+            table = self.pane.table
             names = [c.key.value for c in table.ordered_columns]
             name = self._form_field_name()
             if name in names and table.row_count:
@@ -3715,7 +3673,7 @@ class DbMan(App):
 
     def form_record_edge(self, end):
         """g/G in form row mode: first/last record on the loaded page."""
-        table = self.query_one("#data-table", DataTable)
+        table = self.pane.table
         if table.row_count:
             table.move_cursor(row=table.row_count - 1 if end else 0)
             self._render_form()
@@ -3725,7 +3683,7 @@ class DbMan(App):
         at in form mode."""
         if self.mode != "form":
             return None
-        form = self.query_one("#form-view", FormView)
+        form = self.pane.form
         if not form.fields:
             return None
         return form.fields[form.current].name or None
@@ -3747,7 +3705,7 @@ class DbMan(App):
         return None
 
     def _render_form(self, edit_current=False):
-        form = self.query_one("#form-view", FormView)
+        form = self.pane.form
         row_id = self._form_row_id()
         if row_id is None:
             form.show([FormField("", "No records", None, "", False)])
@@ -3792,7 +3750,7 @@ class DbMan(App):
 
     def form_step(self, delta, edit_current=False):
         """Next/previous record, crossing into the next/previous DB page."""
-        table = self.query_one("#data-table", DataTable)
+        table = self.pane.table
         row = table.cursor_row + delta
         if 0 <= row < table.row_count:
             table.move_cursor(row=row)
