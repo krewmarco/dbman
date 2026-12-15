@@ -1942,6 +1942,9 @@ class DbMan(App):
         return True
 
     async def action_quit(self) -> None:
+        # e2e runs belong to this session (see e2e.py); dev servers don't.
+        import e2e
+        e2e.stop_all()
         self._flush_row_order_sync()
         self._save_workspace_session()
         await super().action_quit()
@@ -2981,6 +2984,9 @@ class DbMan(App):
                     ("stop dev server", "Stop the cursor row's dev server (its whole process group)", table_actions.stop_dev_server),
                     ("show server log", "The last lines of the cursor row's dev server log", table_actions.show_server_log),
                     ("pin dev server port", "Always run the cursor row's branch on one port", table_actions.pin_dev_server_port),
+                    ("run e2e here", "Run the e2e tests in the cursor row's worktree, against its own dev server", table_actions.run_e2e),
+                    ("stop e2e run", "Stop the cursor row's e2e run (the runner and its browsers)", table_actions.stop_e2e),
+                    ("show e2e log", "The cursor row's latest e2e run output", table_actions.show_e2e_log),
                 ):
                     yield SystemCommand(f"dbman: {title}", help_text, partial(self._run_table_action, action))
             if hasattr(self.provider, "create_worktree"):
