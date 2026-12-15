@@ -484,6 +484,31 @@ class DevServers:
         return server
 
 
+def run_install(path: str, command: str, log_path: Path) -> int:
+    """Run an install command in a worktree, output to `log_path`. Blocking.
+    Returns its exit code."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "w") as log:
+        log.write(f"$ {command}\n")
+        log.flush()
+        return subprocess.run(
+            command, shell=True, cwd=path,
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        ).returncode
+
+
+def install_log_path(connection: str, branch: str) -> Path:
+    return LOG_DIR / f"{_slug(connection)}-{_slug(branch)}-install.log"
+
+
+def file_tail(path, lines: int = 5) -> str:
+    try:
+        with open(path, errors="replace") as f:
+            return "".join(f.readlines()[-lines:]).strip()
+    except OSError:
+        return ""
+
+
 def log_tail(server: Server, lines: int = 200) -> str:
     if not server.log_path:
         return "(no log)"

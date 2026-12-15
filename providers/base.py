@@ -264,10 +264,20 @@ class Provider(ABC):
     @abstractmethod
     def delete_item(self, name: str, item_type: str) -> None: ...
 
-    def delete_row(self, name: str, item_type: str, row_key: RowKey) -> None:
+    def describe_delete_row(self, name: str, item_type: str, row_key: RowKey) -> Optional[str]:
+        """The confirmation `d` shows before delete_row, for a provider
+        whose delete does more than remove a row (GitWorkspaceProvider: stop
+        a server, remove a worktree, delete branches). None: the generic
+        "Delete row ...?". Raise ValueError to refuse before asking. May do
+        I/O - the UI calls it off the UI thread."""
+        return None
+
+    def delete_row(self, name: str, item_type: str, row_key: RowKey) -> Optional[str]:
         """Delete/archive a single row, distinct from delete_item's
         table/view-level granularity. Only relevant/implemented for
-        providers with capabilities.delete_row = True."""
+        providers with capabilities.delete_row = True. May return a summary
+        of what was done, shown instead of "Row deleted". Runs off the UI
+        thread."""
         raise NotImplementedError
 
     def reorder_rows(self, name: str, item_type: str, ordered_row_keys: list) -> None:
