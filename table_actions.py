@@ -188,10 +188,64 @@ def _target(ctx: TableContext):
         return None
 
 
+async def _new_worktree(ctx: TableContext, title: str, install: bool) -> Optional[str]:
+    """Ask where, create the cursor row's worktree, optionally install.
+    Returns the path, or None (cancelled, or failed and said why)."""
+    branch = ctx.row_key.value
+    provider = ctx.provider
+    path = await ctx.prompt(
+        title, provider.suggest_worktree_path(branch),
+        lambda text: (text.strip(), None) if text.strip() else (None, "Enter a folder"),
+    )
+    if path is None:
+        return None
+    try:
+        path = await asyncio.to_thread(provider.create_worktree, branch, path)
+    except Exception as e:
+        ctx.notify(f"Can't create the worktree: {e}", severity="error")
+        return None
+    ctx.reload()
+    ctx.notify(f"{branch} → {path}")
+    if install:
+        settings = provider.dev_servers.settings(provider.connection_name, branch)
+        if settings.install_command:
+            log_path = dev_servers.install_log_path(provider.connection_name, branch)
+            ctx.notify(f"Running {settings.install_command} in {branch}...")
+            code = await asyncio.to_thread(dev_servers.run_install, path, settings.install_command, log_path)
+            if code:
+                ctx.notify(f"{settings.install_command} failed ({code}), see {log_path}\n"
+                           f"{dev_servers.file_tail(log_path)}", severity="error")
+            else:
+                ctx.notify(f"{branch}: {settings.install_command} done")
+    return path
+
+
+async def create_worktree(ctx: TableContext):
+    """A worktree for the cursor row's branch, then its install command."""
+    if ctx.row_key is None or ctx.row_key.value is None:
+        ctx.notify("No row selected", severity="error")
+        return
+    branch = ctx.row_key.value
+    if not ctx.provider.can_create_worktree(branch):
+        ctx.notify(f"{branch} already has a worktree", severity="error")
+        return
+    await _new_worktree(ctx, f"New worktree for {branch}:", install=True)
+
+
 async def start_dev_server(ctx: TableContext):
     """Start the cursor row's dev server on a free port. The first time on
     a connection, the serve command is asked for (seeded with a guess) and
-    saved - dbman never runs a command nobody has seen."""
+    saved - dbman never runs a command nobody has seen. A row without a
+    worktree is offered one first."""
+    if (ctx.row_key is not None and ctx.row_key.value is not None
+            and hasattr(ctx.provider, "can_create_worktree")
+            and ctx.provider.can_create_worktree(ctx.row_key.value)):
+        # No install here: start runs it when node_modules is missing, and
+        # shows it as the server's `installing` status.
+        made = await _new_worktree(
+            ctx, f"{ctx.row_key.value} has no worktree. Create one at (esc cancels):", install=False)
+        if made is None:
+            return
     target = _target(ctx)
     if target is None:
         return
