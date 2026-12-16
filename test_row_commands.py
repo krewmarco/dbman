@@ -111,7 +111,31 @@ class BindingTest(unittest.TestCase):
         self.assertEqual(norm("row_commands", "exclusive", ""), 0)
         with self.assertRaises(ValueError):
             norm("row_commands", "exclusive", "maybe")
+        self.assertEqual(norm("row_commands", "status_column", "no"), 0)
+        self.assertEqual(norm("row_commands", "status_column", "yes"), 1)
+        self.assertIsNone(norm("row_commands", "status_column", " "))
+        with self.assertRaisesRegex(ValueError, "status_column is yes or no"):
+            norm("row_commands", "status_column", "sometimes")
         self.assertIn("approved_command", DbmanMetaProvider._read_only_columns("row_commands"))
+
+    def test_status_column_setting(self):
+        row_commands.add_binding("gh", "t", "shown", "true", base_dir=self.base)
+        row_commands.add_binding("gh", "t", "launcher", "true", status_column=False, base_dir=self.base)
+        with MetaDb(self.base).write() as conn:
+            conn.execute("INSERT INTO row_commands (connection, item, name, command) VALUES ('gh', 't', 'blank', 'x')")
+        flags = {b.name: b.status_column for b in row_commands.read_bindings("gh", "t", self.base)}
+        self.assertEqual(flags, {"shown": True, "launcher": False, "blank": True})
+
+    def test_status_column_added_to_an_existing_table(self):
+        # A row_commands table from before status_column existed.
+        row_commands.add_binding("gh", "t", "x", "true", base_dir=self.base)
+        conn = sqlite3.connect(self.base / "dbman.sqlite")
+        conn.execute("ALTER TABLE row_commands DROP COLUMN status_column")
+        conn.commit()
+        conn.close()
+        self.assertTrue(row_commands.get_binding("gh", "t", "x", self.base).status_column)
+        with MetaDb(self.base).read() as conn:
+            self.assertIn("status_column", {r[1] for r in conn.execute("PRAGMA table_info(row_commands)")})
 
 
 def _wait_status(run, timeout=10):
@@ -174,6 +198,12 @@ class RunTest(unittest.TestCase):
         self.assertTrue(cols[1].read_only)
         self.assertEqual(out, [(1, "ok"), (2, None)])
         self.assertEqual(len(errors), 1)  # "#" clashes
+        # status_column off: no column, and a clashing name isn't an error
+        # since nothing would be added.
+        cols, out, errors = row_commands.apply_status(
+            columns, rows, keys, [row_commands.RowCommand("job", "true", status_column=False),
+                                  row_commands.RowCommand("#", "x", status_column=False)], "c", "t")
+        self.assertEqual(([c.name for c in cols], out, errors), (["#"], rows, []))
 
 
 class AppTest(unittest.TestCase):

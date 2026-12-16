@@ -3,7 +3,7 @@
 A computed column maps a row to a value; a row command maps a row to a
 process, and its status comes back into the grid as a column. A binding is
 a row in dbman.sqlite's `row_commands` table - (connection, item, name,
-command, cwd, exclusive, approved_command) - edited by browsing that file,
+command, cwd, exclusive, status_column, approved_command) - edited by browsing that file,
 like `computed_columns`.
 
 - `command` is shell text with placeholders for the row's columns, in
@@ -20,6 +20,8 @@ like `computed_columns`.
   cwd.
 - `exclusive`: at most one run of this command at a time across the item's
   rows (e2e's one-suite-per-backend rule, as a setting).
+- `status_column`: `no` leaves out the status column, for a launcher whose
+  result is just a notify (blank or `yes` shows it).
 - `approved_command` is the template as last confirmed. A run whose template
   differs (the first run, or after an edit) shows the template and this
   row's command and asks first: dbman never runs a command nobody has seen.
@@ -69,6 +71,8 @@ class RowCommand:
     cwd: Optional[str] = None
     exclusive: bool = False
     approved_command: Optional[str] = None
+    # False: no status column (a launcher - the run's end is a notify).
+    status_column: bool = True
 
     @property
     def approved(self) -> bool:
@@ -171,14 +175,14 @@ def row_id(row_key) -> str:
 
 # ---- bindings (dbman.sqlite's row_commands) ----
 
-_SELECT = ("SELECT name, command, cwd, exclusive, approved_command FROM row_commands"
+_SELECT = ("SELECT name, command, cwd, exclusive, approved_command, status_column FROM row_commands"
            " WHERE connection = ? AND item = ? AND name IS NOT NULL AND name != ''")
 
 
 def _from_row(r) -> RowCommand:
-    name, command, cwd, exclusive, approved = r
+    name, command, cwd, exclusive, approved, status_column = r
     return RowCommand(name, (command or "").strip() or None, (cwd or "").strip() or None,
-                      bool(exclusive), approved)
+                      bool(exclusive), approved, status_column is None or bool(status_column))
 
 
 def read_bindings(connection: str, item: str, base_dir: Optional[Path] = None) -> list[RowCommand]:
@@ -200,7 +204,7 @@ def get_binding(connection: str, item: str, name: str, base_dir: Optional[Path] 
 
 
 def add_binding(connection: str, item: str, name: str, command: Optional[str] = None,
-                cwd: Optional[str] = None, exclusive: bool = False,
+                cwd: Optional[str] = None, exclusive: bool = False, status_column: bool = True,
                 base_dir: Optional[Path] = None) -> None:
     if command:
         check_template(command)
@@ -208,9 +212,9 @@ def add_binding(connection: str, item: str, name: str, command: Optional[str] = 
         conn.execute("INSERT OR IGNORE INTO connections (name) VALUES (?)", (connection,))
         try:
             conn.execute(
-                "INSERT INTO row_commands (connection, item, name, command, cwd, exclusive)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (connection, item, name, command, cwd, int(exclusive)),
+                "INSERT INTO row_commands (connection, item, name, command, cwd, exclusive, status_column)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (connection, item, name, command, cwd, int(exclusive), int(status_column)),
             )
         except sqlite3.IntegrityError:
             raise ValueError(f"a row command named {name!r} already exists") from None
@@ -316,13 +320,16 @@ def stop_all() -> None:
 
 def apply_status(columns: list[Column], rows: list, row_keys: list, bindings: list[RowCommand],
                  connection: str, item: str) -> tuple[list[Column], list, list[str]]:
-    """Append one read-only status column per binding: the latest run's
-    status for each row, empty if it never ran here. Returns (columns,
-    rows, errors); a name clashing with another column is skipped."""
+    """Append one read-only status column per binding that wants one
+    (`status_column`): the latest run's status for each row, empty if it
+    never ran here. Returns (columns, rows, errors); a name clashing with
+    another column is skipped."""
     errors: list[str] = []
     taken = {c.name for c in columns}
     shown = []
     for b in bindings:
+        if not b.status_column:
+            continue
         if b.name in taken:
             errors.append(f"row command {b.name!r} clashes with a column of that name; no status column")
             continue

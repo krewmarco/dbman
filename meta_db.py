@@ -142,7 +142,9 @@ CREATE TABLE IF NOT EXISTS computed_columns (
 -- template like gh pr checkout {row["#"]}, each value shell-quoted; `cwd`
 -- where it runs (default: dbman's cwd); `exclusive` 1 for one run at a time
 -- across the item's rows. `approved_command` is the template as last
--- confirmed - a different one asks before it runs. Every column may be NULL
+-- confirmed - a different one asks before it runs. `status_column` 0 leaves
+-- out the run-status column (a launcher, whose result is a notify anyway);
+-- NULL or 1 shows it. Every column may be NULL
 -- so `a` adds a blank row. A new table needs no schema version: every open
 -- creates a missing config table (_restore_tables), so it can't collide
 -- with a numbered upgrade made on another branch.
@@ -156,6 +158,7 @@ CREATE TABLE IF NOT EXISTS row_commands (
     cwd TEXT,
     exclusive INTEGER,
     approved_command TEXT,
+    status_column INTEGER,
     UNIQUE (connection, item, name)
 );
 -- How a connection's dev servers are run (v7, see dev_servers.py). An
@@ -332,6 +335,7 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
 # also in the CREATE TABLE above, for a fresh file.
 ADDED_COLUMNS = (
     ("dev_server_settings", "e2e_command", "TEXT"),
+    ("row_commands", "status_column", "INTEGER"),
 )
 
 

@@ -197,13 +197,17 @@ class DbmanMetaProvider(SqlAlchemyProvider):
                 import row_commands
                 row_commands.check_template(text, quoted_ok=column == "cwd")
             return text or None
-        if name == "row_commands" and column == "exclusive":
+        if name == "row_commands" and column in ("exclusive", "status_column"):
             text = str(value if value is not None else "").strip().lower()
-            if text in ("", "0", "no", "false", "n"):
+            if not text:
+                # exclusive: blank is no; status_column: blank is the
+                # default, shown.
+                return 0 if column == "exclusive" else None
+            if text in ("0", "no", "false", "n"):
                 return 0
             if text in ("1", "yes", "true", "y"):
                 return 1
-            raise ValueError("exclusive is yes or no")
+            raise ValueError(f"{column} is yes or no")
         if name == "dev_server_settings":
             return _normalize_dev_server_setting(column, value)
         if name == "dev_server_branches" and column == "port":
