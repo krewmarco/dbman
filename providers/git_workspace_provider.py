@@ -881,8 +881,11 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         other worktrees if they share a folder (hgf2: .claude/worktrees),
         else a sibling folder outside the repo - one inside it would show up
         as untracked files in the main checkout unless it's gitignored."""
-        others = [p for p, _ in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain"))
-                  if os.path.realpath(p) != os.path.realpath(self.root)]
+        # Branch worktrees only: a detached one (branch-review's throwaway
+        # copies in $TMPDIR) would add a second folder and send every new
+        # worktree to the fallback.
+        others = [p for p, b in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain"))
+                  if b is not None and os.path.realpath(p) != os.path.realpath(self.root)]
         parents = {os.path.dirname(p) for p in others}
         folder = parents.pop() if len(parents) == 1 else f"{self.root}-worktrees"
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
