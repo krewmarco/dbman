@@ -54,6 +54,9 @@ _READ_ONLY = {
         "worktree_path", "connection", "branch", "port", "pid", "pgid", "url",
         "command", "log_path", "started_at", "status",
     },
+    # Set only by confirming a run (row_commands.approve): editing it would
+    # approve a command without seeing it.
+    "row_commands": {"approved_command"},
 }
 
 # Columns whose values carry credentials.
@@ -185,6 +188,22 @@ class DbmanMetaProvider(SqlAlchemyProvider):
                 computed.compile_expression(text)
                 text = str(computed.parse_expression(text))
             return text or None
+        if name == "row_commands" and column in ("command", "cwd"):
+            # Placeholders checked for shape and quoting; column names can't
+            # be (that needs the item's columns), so a wrong one is refused
+            # when the command runs.
+            text = str(value or "").strip()
+            if text:
+                import row_commands
+                row_commands.check_template(text, quoted_ok=column == "cwd")
+            return text or None
+        if name == "row_commands" and column == "exclusive":
+            text = str(value if value is not None else "").strip().lower()
+            if text in ("", "0", "no", "false", "n"):
+                return 0
+            if text in ("1", "yes", "true", "y"):
+                return 1
+            raise ValueError("exclusive is yes or no")
         if name == "dev_server_settings":
             return _normalize_dev_server_setting(column, value)
         if name == "dev_server_branches" and column == "port":

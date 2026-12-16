@@ -30,6 +30,7 @@ SCHEMA_VERSION = 9
 CONFIG_TABLES = (
     "connections", "sessions", "item_settings", "column_settings", "workspace", "csv_directories",
     "computed_columns", "dev_server_settings", "dev_servers", "dev_server_branches",
+    "row_commands",
 )
 
 # The whole schema, and the one place it lives. Browsing dbman.sqlite shows
@@ -136,6 +137,26 @@ CREATE TABLE IF NOT EXISTS computed_columns (
     column_name TEXT,
     expression TEXT,
     UNIQUE (connection, item, column_name)
+);
+-- Shell commands run from a row (see row_commands.py): `command` is a
+-- template like gh pr checkout {row["#"]}, each value shell-quoted; `cwd`
+-- where it runs (default: dbman's cwd); `exclusive` 1 for one run at a time
+-- across the item's rows. `approved_command` is the template as last
+-- confirmed - a different one asks before it runs. Every column may be NULL
+-- so `a` adds a blank row. A new table needs no schema version: every open
+-- creates a missing config table (_restore_tables), so it can't collide
+-- with a numbered upgrade made on another branch.
+CREATE TABLE IF NOT EXISTS row_commands (
+    id INTEGER PRIMARY KEY,
+    connection TEXT
+        REFERENCES connections (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    item TEXT,
+    name TEXT,
+    command TEXT,
+    cwd TEXT,
+    exclusive INTEGER,
+    approved_command TEXT,
+    UNIQUE (connection, item, name)
 );
 -- How a connection's dev servers are run (v7, see dev_servers.py). An
 -- empty serve_command turns them off; "{port}" in it is the picked port
