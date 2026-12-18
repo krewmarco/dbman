@@ -143,6 +143,30 @@ class ScanTest(unittest.TestCase):
         # A continuation that isn't listed doesn't supersede.
         self.assertEqual(cs.superseded_ids(sessions), {"old"})
 
+    def test_context_size_and_idle(self):
+        def reply(tokens, ts, sidechain=False, text="ok"):
+            return {"type": "assistant", "isSidechain": sidechain, "timestamp": ts, "cwd": self.root,
+                    "gitBranch": "main", "message": {"content": text, "usage": {
+                        "input_tokens": 4, "cache_creation_input_tokens": 10,
+                        "cache_read_input_tokens": tokens - 1014, "output_tokens": 1000,
+                        "iterations": [{"input_tokens": 1}]}}}
+        self.fake.write(self.root, "s1", [
+            reply(150_000, "2026-01-01T10:00:00Z"),
+            reply(182_400, "2026-01-01T11:00:00Z",
+                  text='quoting "usage":{"input_tokens":999999} in content'),
+            reply(5_000, "2026-01-01T11:30:00Z", sidechain=True),  # a subagent's, not ours
+        ])
+        s = self.scan()["s1"]
+        self.assertEqual(s.context, 182_400)
+        self.assertEqual(cs.size_text(s.context), "182k")
+        self.assertEqual(cs.size_text(0), "")
+        now = 1767267000.0  # 2026-01-01T11:30:00Z
+        self.assertEqual(cs.idle_text(s.active, now), "now")
+        self.assertEqual(cs.idle_text(s.active, now + 59 * 60), "59m")
+        self.assertEqual(cs.idle_text(s.active, now + 3 * 3600 + 5), "3h")
+        self.assertEqual(cs.idle_text(s.active, now + 5 * 86400), "5d")
+        self.assertEqual(cs.idle_text(""), "")
+
     def test_unreadable_lines_are_skipped(self):
         self.fake.write(self.root, "s1", ["not json", '{"type":"ai-title",', msg(self.root, "main", "2026-01-01T10:00:00Z")])
         self.assertEqual(dict(self.scan()["s1"].branches), {"main": 1})
@@ -195,6 +219,8 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(rows["feat"]["claude"], "● feat work")
         self.assertEqual((rows["feat"]["claude_session"], rows["feat"]["claude_cwd"]), ("s-feat", self.wt))
         self.assertEqual(rows["feat"]["path"], self.wt)
+        self.assertEqual(rows["feat"]["claude_size"], "")  # no replies in the fixture
+        self.assertTrue(rows["feat"]["claude_idle"].endswith("d"))  # its last line is in 2026-01
         # Both sessions touched main; s-pr, which is still on it, comes
         # first (s-feat moved on). s-pr reaches quiet through its PR.
         self.assertEqual(rows["main"]["claude"], "s-pr (+1)")
@@ -216,6 +242,8 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(set(rows), {"s-feat", "s-pr"})
         self.assertEqual(rows["s-feat"]["branches"], "main, feat")
         self.assertEqual((rows["s-feat"]["branch"], rows["s-feat"]["live"]), ("feat", "busy"))
+        self.assertIn("size", rows["s-feat"])
+        self.assertTrue(rows["s-feat"]["idle"].endswith("d"))
         self.assertEqual(rows["s-pr"]["prs"], "#9")
         self.assertEqual(page.row_keys[0], RowKey(page.rows[0][0]))
         key = next(c for c in page.columns if c.primary_key)

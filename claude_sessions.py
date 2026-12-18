@@ -19,6 +19,11 @@ the table.
 - A session `continued-in` another is superseded: listed, never the latest.
 - Live sessions come from `~/.claude/sessions/<pid>.json` (sessionId,
   status), kept only while the pid is alive.
+- `context` is what resuming re-reads: the last main-thread reply's
+  `usage` (input + cache write + cache read + output tokens). It drops after
+  a compaction, unlike the file's size. With `idle` (time since the last
+  line) it says what a resume costs: a big context idle past the prompt
+  cache's lifetime (an hour at most) is re-read at full price.
 
 Files only ever grow, so each is read from where the last scan stopped
 (module-level cache keyed by path; a file that shrank is reread): a refresh
@@ -27,7 +32,9 @@ costs the new lines, not the 18MB of history.
 import json
 import os
 import re
+import time
 from collections import Counter
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -56,6 +63,7 @@ class Session:
     prs: set = field(default_factory=set)
     continued_in: str = ""
     live: str = ""        # status of a running claude for it ("idle", "busy"), else ""
+    context: int = 0      # tokens in context at the last reply (0: unknown)
 
     @property
     def title(self) -> str:
@@ -106,6 +114,30 @@ def _last(key: str, line: bytes) -> Optional[str]:
         return None
 
 
+def _usage_tokens(line: bytes) -> Optional[int]:
+    """Context tokens from an assistant line's message.usage: decodes just
+    that object (raw_decode from its brace), not the whole line."""
+    needle = b'"usage":{'
+    end = len(line)
+    while True:
+        i = line.rfind(needle, 0, end)
+        if i < 0:
+            return None
+        if i == 0 or line[i - 1] != 0x5C:
+            break
+        end = i
+    try:
+        usage, _ = json.JSONDecoder().raw_decode(line[i + len(needle) - 1:].decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    total = 0
+    for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"):
+        value = usage.get(key)
+        if isinstance(value, int):
+            total += value
+    return total or None
+
+
 def _read_line(s: Session, line: bytes) -> None:
     if len(line) < 4000 and any(t in line for t in _SMALL_TYPES):
         try:
@@ -130,6 +162,10 @@ def _read_line(s: Session, line: bytes) -> None:
     if branch and branch != "HEAD":
         s.branches[branch] += 1
         s.last_branch = branch
+    if b'"type":"assistant"' in line and b'"isSidechain":true' not in line:
+        tokens = _usage_tokens(line)
+        if tokens:
+            s.context = tokens
     ts = _last("timestamp", line)
     if ts:
         s.started = s.started or ts
@@ -246,6 +282,37 @@ def superseded_ids(sessions: list) -> set:
     instead (a background job's continuation often isn't: no branch lines)."""
     listed = {s.id for s in sessions}
     return {s.id for s in sessions if s.continued_in and s.continued_in in listed}
+
+
+def size_text(tokens: int) -> str:
+    """182345 -> "182k"; 0 (unknown) -> ""."""
+    if not tokens:
+        return ""
+    return f"{tokens / 1000:.0f}k" if tokens >= 1000 else str(tokens)
+
+
+def idle_seconds(active: str, now: Optional[float] = None) -> Optional[float]:
+    if not active:
+        return None
+    try:
+        at = datetime.fromisoformat(active.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    return max(0.0, (now if now is not None else time.time()) - at)
+
+
+def idle_text(active: str, now: Optional[float] = None) -> str:
+    """Time since the session's last line: "now", "12m", "3h", "5d"."""
+    seconds = idle_seconds(active, now)
+    if seconds is None:
+        return ""
+    if seconds < 60:
+        return "now"
+    if seconds < 3600:
+        return f"{seconds // 60:.0f}m"
+    if seconds < 86400:
+        return f"{seconds // 3600:.0f}h"
+    return f"{seconds // 86400:.0f}d"
 
 
 def summary(items: list) -> str:

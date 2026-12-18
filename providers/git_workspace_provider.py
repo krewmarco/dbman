@@ -89,6 +89,8 @@ _COLUMNS = [
     # hidden columns too. With no session, claude_cwd is the worktree, so
     # the same command can start one there.
     ("claude", "TEXT"),
+    ("claude_size", "TEXT"),  # the best session's context ("182k" tokens)
+    ("claude_idle", "TEXT"),  # since its last activity ("3h")
     ("claude_session", "TEXT"),
     ("claude_cwd", "TEXT"),
     ("path", "TEXT"),  # the worktree, absolute ("worktree" is relative to the root)
@@ -99,6 +101,8 @@ _SESSION_COLUMNS = [
     ("session", "TEXT PRIMARY KEY"),
     ("title", "TEXT"),
     ("live", "TEXT"),       # status of a running claude for it, else ""
+    ("size", "TEXT"),       # context a resume re-reads, in tokens ("182k")
+    ("idle", "TEXT"),       # since its last activity ("3h")
     ("branch", "TEXT"),     # the branch it was last on
     ("branches", "TEXT"),   # every branch it touched, most lines first
     ("prs", "TEXT"),        # PRs it linked
@@ -668,7 +672,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 if server and server.status == dev_servers.RUNNING else "",
                 server.status if server else "",
                 self._e2e_status(b.worktree_path),
-                *self._claude_cells(claude_by_branch.get(b.name, []), b.worktree_path),
+                *self._claude_cells(claude_by_branch.get(b.name, []), b.worktree_path, now),
                 b.worktree_path or "",
             ))
         # Newest activity first among siblings, then depth-first so each
@@ -689,7 +693,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 marks = ", ".join("?" for _ in _COLUMNS)
                 conn.exec_driver_sql(f"INSERT INTO {WORK_TABLE} VALUES ({marks})", rows)
             conn.exec_driver_sql(f"DELETE FROM {SESSIONS_TABLE}")
-            session_rows = self._session_rows(sessions)
+            session_rows = self._session_rows(sessions, now)
             if session_rows:
                 marks = ", ".join("?" for _ in _SESSION_COLUMNS)
                 conn.exec_driver_sql(f"INSERT INTO {SESSIONS_TABLE} VALUES ({marks})", session_rows)
@@ -711,20 +715,24 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             return []
 
     @staticmethod
-    def _claude_cells(items: list, worktree_path: Optional[str]) -> tuple:
-        """(claude, claude_session, claude_cwd) for a branch's row."""
+    def _claude_cells(items: list, worktree_path: Optional[str], now: float) -> tuple:
+        """(claude, claude_size, claude_idle, claude_session, claude_cwd)
+        for a branch's row."""
         if not items:
-            return "", "", worktree_path or ""
+            return "", "", "", "", worktree_path or ""
         best = items[0]
-        return claude_sessions.summary(items), best.id, best.cwd
+        return (claude_sessions.summary(items), claude_sessions.size_text(best.context),
+                claude_sessions.idle_text(best.active, now), best.id, best.cwd)
 
     @staticmethod
-    def _session_rows(sessions: list) -> list:
+    def _session_rows(sessions: list, now: float) -> list:
         superseded = claude_sessions.superseded_ids(sessions)
         rows = []
         for s in sessions:
             rows.append((
-                s.id, s.title, s.live, s.last_branch,
+                s.id, s.title, s.live,
+                claude_sessions.size_text(s.context), claude_sessions.idle_text(s.active, now),
+                s.last_branch,
                 ", ".join(b for b, _ in s.branches.most_common()),
                 ", ".join(f"#{n}" for n in sorted(s.prs)),
                 _local_time(s.started), _local_time(s.active),
