@@ -3014,13 +3014,16 @@ class DbMan(App):
                 ):
                     yield SystemCommand(f"dbman: {title}", help_text,
                                         partial(self._run_table_action, partial(action, name=command.name)))
-            if hasattr(self.provider, "create_worktree"):
+            # Rows that are branches (not e.g. the workspace's claude_sessions
+            # table): supports_dev_servers is the per-item answer to that.
+            branch_rows = self.provider.supports_dev_servers(self.current_item, self.current_type)
+            if branch_rows and hasattr(self.provider, "create_worktree"):
                 yield SystemCommand(
                     "dbman: create worktree",
                     "Check out the cursor row's branch in a new worktree, then run the install command",
                     partial(self._run_table_action, table_actions.create_worktree),
                 )
-            if hasattr(self.provider, "pr_url"):
+            if branch_rows and hasattr(self.provider, "pr_url"):
                 yield SystemCommand(
                     "dbman: open PR", "Open the cursor row's pull request in the browser",
                     partial(self._run_table_action, table_actions.open_pr),
