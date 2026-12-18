@@ -144,7 +144,8 @@ CREATE TABLE IF NOT EXISTS computed_columns (
 -- across the item's rows. `approved_command` is the template as last
 -- confirmed - a different one asks before it runs. `status_column` 0 leaves
 -- out the run-status column (a launcher, whose result is a notify anyway);
--- NULL or 1 shows it. Every column may be NULL
+-- NULL or 1 shows it. `open_on` lists what space runs it from: `row`
+-- and/or column names, comma-separated. Every column may be NULL
 -- so `a` adds a blank row. A new table needs no schema version: every open
 -- creates a missing config table (_restore_tables), so it can't collide
 -- with a numbered upgrade made on another branch.
@@ -159,6 +160,7 @@ CREATE TABLE IF NOT EXISTS row_commands (
     exclusive INTEGER,
     approved_command TEXT,
     status_column INTEGER,
+    open_on TEXT,
     UNIQUE (connection, item, name)
 );
 -- How a connection's dev servers are run (v7, see dev_servers.py). An
@@ -336,6 +338,7 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
 ADDED_COLUMNS = (
     ("dev_server_settings", "e2e_command", "TEXT"),
     ("row_commands", "status_column", "INTEGER"),
+    ("row_commands", "open_on", "TEXT"),
 )
 
 

@@ -22,6 +22,10 @@ like `computed_columns`.
   rows (e2e's one-suite-per-backend rule, as a setting).
 - `status_column`: `no` leaves out the status column, for a launcher whose
   result is just a notify (blank or `yes` shows it).
+- `open_on`: what `space` runs it from - `row` (row select mode) and/or
+  column names (field mode on that column, and that field in form mode),
+  comma-separated. Blank: only the palette. It wins over the provider's own
+  row opener and field mode's whole-value viewer.
 - `approved_command` is the template as last confirmed. A run whose template
   differs (the first run, or after an edit) shows the template and this
   row's command and asks first: dbman never runs a command nobody has seen.
@@ -73,6 +77,8 @@ class RowCommand:
     approved_command: Optional[str] = None
     # False: no status column (a launcher - the run's end is a notify).
     status_column: bool = True
+    # What space runs it from: "row" and/or column names (parse_open_on).
+    open_on: tuple = ()
 
     @property
     def approved(self) -> bool:
@@ -175,14 +181,26 @@ def row_id(row_key) -> str:
 
 # ---- bindings (dbman.sqlite's row_commands) ----
 
-_SELECT = ("SELECT name, command, cwd, exclusive, approved_command, status_column FROM row_commands"
+_SELECT = ("SELECT name, command, cwd, exclusive, approved_command, status_column, open_on FROM row_commands"
            " WHERE connection = ? AND item = ? AND name IS NOT NULL AND name != ''")
 
 
+def parse_open_on(text: Optional[str]) -> tuple:
+    """`open_on` as a tuple: "row, claude_session" -> ("row", "claude_session")."""
+    return tuple(dict.fromkeys(p.strip() for p in (text or "").split(",") if p.strip()))
+
+
 def _from_row(r) -> RowCommand:
-    name, command, cwd, exclusive, approved, status_column = r
+    name, command, cwd, exclusive, approved, status_column, open_on = r
     return RowCommand(name, (command or "").strip() or None, (cwd or "").strip() or None,
-                      bool(exclusive), approved, status_column is None or bool(status_column))
+                      bool(exclusive), approved, status_column is None or bool(status_column),
+                      parse_open_on(open_on))
+
+
+def opener(bindings: list, target: str) -> Optional[RowCommand]:
+    """The binding `space` runs for `target` ("row", or a column name): the
+    first, in id order, with a command and `target` in its open_on."""
+    return next((b for b in bindings if b.command and target in b.open_on), None)
 
 
 def read_bindings(connection: str, item: str, base_dir: Optional[Path] = None) -> list[RowCommand]:
@@ -205,16 +223,17 @@ def get_binding(connection: str, item: str, name: str, base_dir: Optional[Path] 
 
 def add_binding(connection: str, item: str, name: str, command: Optional[str] = None,
                 cwd: Optional[str] = None, exclusive: bool = False, status_column: bool = True,
-                base_dir: Optional[Path] = None) -> None:
+                base_dir: Optional[Path] = None, open_on: Optional[str] = None) -> None:
     if command:
         check_template(command)
     with MetaDb(base_dir).write() as conn:
         conn.execute("INSERT OR IGNORE INTO connections (name) VALUES (?)", (connection,))
         try:
             conn.execute(
-                "INSERT INTO row_commands (connection, item, name, command, cwd, exclusive, status_column)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (connection, item, name, command, cwd, int(exclusive), int(status_column)),
+                "INSERT INTO row_commands (connection, item, name, command, cwd, exclusive, status_column, open_on)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (connection, item, name, command, cwd, int(exclusive), int(status_column),
+                 ", ".join(parse_open_on(open_on)) or None),
             )
         except sqlite3.IntegrityError:
             raise ValueError(f"a row command named {name!r} already exists") from None

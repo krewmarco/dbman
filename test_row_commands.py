@@ -126,6 +126,24 @@ class BindingTest(unittest.TestCase):
         flags = {b.name: b.status_column for b in row_commands.read_bindings("gh", "t", self.base)}
         self.assertEqual(flags, {"shown": True, "launcher": False, "blank": True})
 
+    def test_open_on(self):
+        self.assertEqual(row_commands.parse_open_on(" row, claude_session,, row "), ("row", "claude_session"))
+        self.assertEqual(row_commands.parse_open_on(None), ())
+        row_commands.add_binding("gh", "t", "none", None, open_on="row", base_dir=self.base)
+        row_commands.add_binding("gh", "t", "first", "true", open_on="row ,title", base_dir=self.base)
+        row_commands.add_binding("gh", "t", "second", "true", open_on="row", base_dir=self.base)
+        bindings = row_commands.read_bindings("gh", "t", self.base)
+        # In id order, skipping one without a command.
+        self.assertEqual(row_commands.opener(bindings, "row").name, "first")
+        self.assertEqual(row_commands.opener(bindings, "title").name, "first")
+        self.assertIsNone(row_commands.opener(bindings, "other"))
+        with MetaDb(self.base).read() as conn:
+            stored = conn.execute("SELECT open_on FROM row_commands WHERE name = 'first'").fetchone()[0]
+        self.assertEqual(stored, "row, title")
+        norm = DbmanMetaProvider._normalize_value
+        self.assertEqual(norm("row_commands", "open_on", " row ,session "), "row, session")
+        self.assertIsNone(norm("row_commands", "open_on", " , "))
+
     def test_status_column_added_to_an_existing_table(self):
         # A row_commands table from before status_column existed.
         row_commands.add_binding("gh", "t", "x", "true", base_dir=self.base)
@@ -258,6 +276,58 @@ class AppTest(unittest.TestCase):
                 self.assertEqual(next(iter(app.row_values.values()))["show"], "ok")
                 self.assertTrue(row_commands.get_binding("plants", "plants", "show").approved)
                 self.assertEqual((self.base / "out.txt").read_text(), "tomato|it's red")
+
+        asyncio.run(go())
+
+    def test_space_runs_open_on(self):
+        import dbman
+        from textual.coordinate import Coordinate
+
+        url = f"sqlite:///{self.base / 'plants.sqlite'}"
+        app = dbman.DbMan(url, workspace_name="plants")
+        command = "printf '%s' {row.name} >> out.txt"
+        row_commands.add_binding("plants", "plants", "show", command, status_column=False, open_on="row, name")
+        row_commands.approve("plants", "plants", "show", command)
+        out = self.base / "out.txt"
+
+        async def wait_for(text):
+            for _ in range(100):
+                await pilot_ref[0].pause(0.05)
+                if out.exists() and out.read_text() == text:
+                    return
+            self.fail(f"out.txt is {out.read_text() if out.exists() else None!r}, not {text!r}")
+
+        pilot_ref = []
+
+        async def go():
+            async with app.run_test() as pilot:
+                pilot_ref.append(pilot)
+                await pilot.pause()
+                app.load_item("plants", "table")
+                await pilot.pause()
+                grid = app.query_one("#data-table")
+                grid.focus()
+                await pilot.pause()
+                names = [c.key.value for c in grid.ordered_columns]
+                # Field mode on a listed column: runs it.
+                grid.cursor_coordinate = Coordinate(0, names.index("name"))
+                self.assertTrue(app.check_action("open_row", ()))
+                app.action_open_row()
+                await wait_for("tomato")
+                # Field mode on another column: still the cell viewer.
+                grid.cursor_coordinate = Coordinate(0, names.index("secret"))
+                app.action_open_row()
+                await pilot.pause()
+                self.assertIsInstance(app.screen, dbman.CellViewerScreen)
+                app.pop_screen()
+                await pilot.pause()
+                # Row mode: "row" is listed, so space runs it, though a
+                # plain SQLite table's rows open nowhere.
+                app.select_mode = "row"
+                grid.cursor_type = "row"
+                self.assertTrue(app.check_action("open_row", ()))
+                app.action_open_row()
+                await wait_for("tomatotomato")
 
         asyncio.run(go())
 

@@ -1251,7 +1251,8 @@ def _open_row_ctx(app):
         return True
     if app.select_mode != "row" or not app.rows_editable:
         return False
-    return app.provider.can_open_row(app.current_item, app.current_type)
+    return (app.space_command("row") is not None
+            or app.provider.can_open_row(app.current_item, app.current_type))
 
 
 def _on_rows(app):
@@ -1590,6 +1591,9 @@ class DbMan(App):
         self.current_item = None
         self.current_type = None
         self.rows_editable = False
+        # The current item's row commands, as of its last load: what space
+        # may run (space_command), read without I/O from check_action.
+        self.item_row_commands = []
         self.row_keys = {}
         self.raw_docs = {}
         self.row_values = {}
@@ -3447,9 +3451,27 @@ class DbMan(App):
         coord = grid.cursor_coordinate
         row_id_str = list(grid.rows.values())[coord.row].key.value
         if self.select_mode == "field":
+            column = grid.ordered_columns[coord.column].key.value
+            if self._run_space_command(column):
+                return
             self._view_cell(coord, row_id_str)
             return
+        if self._run_space_command("row"):
+            return
         self._open_row_key(self.row_keys.get(row_id_str))
+
+    def space_command(self, target):
+        """The row command space runs for `target` ("row" or a column
+        name), from the bindings' `open_on`; None if space keeps its own
+        meaning there."""
+        return row_commands.opener(self.item_row_commands, target)
+
+    def _run_space_command(self, target) -> bool:
+        binding = self.space_command(target)
+        if binding is None:
+            return False
+        self._run_table_action(partial(table_actions.run_row_command, name=binding.name))
+        return True
 
     def _open_row_key(self, row_key):
         """Open a row where its provider says it leads. Shared by row
@@ -3954,9 +3976,12 @@ class DbMan(App):
         opens the record, where the provider gives rows somewhere to go.
         Every value is already on screen in full, so unlike the grid's
         field mode there's no "show the whole value" to fall back on."""
-        return _is_url(field.value) or self._form_row_opens()
+        return (self.space_command(field.name) is not None or _is_url(field.value)
+                or self.space_command("row") is not None or self._form_row_opens())
 
     def form_open(self, field):
+        if self._run_space_command(field.name):
+            return
         if _is_url(field.value):
             try:
                 browser.open_url(field.value.strip())
@@ -3964,6 +3989,8 @@ class DbMan(App):
                 self.notify(f"Could not open in browser: {e}", severity="error")
                 return
             self.notify("Opened in browser")
+        elif self._run_space_command("row"):
+            pass
         elif self._form_row_opens():
             self._open_row_key(self.row_keys.get(self._form_row_id()))
         else:
@@ -4014,6 +4041,8 @@ class DbMan(App):
             columns, rows, self.view_settings.connection, bindings,
         )
         commands = row_commands.read_bindings(self.view_settings.connection, item)
+        if item == self.current_item:
+            self.item_row_commands = commands
         if commands:
             columns, rows, status_errors = row_commands.apply_status(
                 columns, rows, row_keys or [], commands, self.view_settings.connection, item,

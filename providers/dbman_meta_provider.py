@@ -197,6 +197,9 @@ class DbmanMetaProvider(SqlAlchemyProvider):
                 import row_commands
                 row_commands.check_template(text, quoted_ok=column == "cwd")
             return text or None
+        if name == "row_commands" and column == "open_on":
+            import row_commands
+            return ", ".join(row_commands.parse_open_on(str(value or ""))) or None
         if name == "row_commands" and column in ("exclusive", "status_column"):
             text = str(value if value is not None else "").strip().lower()
             if not text:
