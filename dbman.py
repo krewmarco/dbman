@@ -35,6 +35,7 @@ from virtual_table import OptionPickerTable, PromptScreen, RowEdit, VirtualTable
 from column_meta import ColumnMetadataTable
 from workspace import WorkspaceStore, ConnectionSession
 import computed
+import row_commands
 import table_model
 import table_actions
 import browser
@@ -1592,6 +1593,7 @@ class DbMan(App):
         self.row_keys = {}
         self.raw_docs = {}
         self.row_values = {}
+        self.source_values = {}
         self.column_widths = {}
         self._sidebar_rows = []  # see _rebuild_sidebar/_highlight_sidebar_item
         self._sidebar_rebuilding = False
@@ -1801,6 +1803,7 @@ class DbMan(App):
         self.row_keys = {}
         self.raw_docs = {}
         self.row_values = {}
+        self.source_values = {}
         self.column_widths = {}
         self.columns_by_name = {}
         self.auto_column_widths = {}
@@ -1945,6 +1948,7 @@ class DbMan(App):
         # e2e runs belong to this session (see e2e.py); dev servers don't.
         import e2e
         e2e.stop_all()
+        row_commands.stop_all()
         self._flush_row_order_sync()
         self._save_workspace_session()
         await super().action_quit()
@@ -2043,6 +2047,7 @@ class DbMan(App):
                 self.row_keys = {}
                 self.raw_docs = {}
                 self.row_values = {}
+                self.source_values = {}
                 self.columns_by_name = {}
                 self.auto_column_widths = {}
                 self.fit_column_widths = {}
@@ -2074,7 +2079,8 @@ class DbMan(App):
                     saved_settings = self.view_settings.get(name)
                     if saved_settings.sort_column:
                         self.sort = [(saved_settings.sort_column, saved_settings.sort_direction or "asc")]
-                if self.sort and self.sort[0][0] in self._computed_names(name):
+                if self.sort and self.sort[0][0] in self._computed_names(name) | {
+                        b.name for b in row_commands.read_bindings(self.view_settings.connection, name)}:
                     # Only reachable via ColumnMetadataTable's Sort row; the
                     # provider can't see the column, so every load would fail.
                     self.sort = []
@@ -2101,6 +2107,7 @@ class DbMan(App):
                     self.row_keys = {}
                     self.raw_docs = {}
                     self.row_values = {}
+                    self.source_values = {}
                     self.row_order = []
                     self.rendered_rows = {}
                     self.page_has_more = page.has_more
@@ -2108,7 +2115,9 @@ class DbMan(App):
                     self.rows_editable = bool(page.row_keys) and page.row_keys[0].value is not None
 
                     view_settings = self.view_settings.get(name)
-                    page_columns, page_rows = self._with_computed_columns(name, page.columns, page.rows)
+                    page_columns, page_rows = self._with_computed_columns(
+                        name, page.columns, page.rows, row_keys=page.row_keys,
+                    )
                     self.table_columns = [c.name for c in page_columns]
                     # Key columns come first and stay put (DataTable's fixed
                     # columns, themed by $dbman-key-column-background).
@@ -2163,6 +2172,9 @@ class DbMan(App):
                             key_str = str(row_key.value)
                         self.row_keys[key_str] = row_key
                         self.row_values[key_str] = dict(zip((c.name for c in display_columns), row))
+                        # Every column, hidden ones too: what a row command's
+                        # template is rendered from (row_commands.render).
+                        self.source_values[key_str] = dict(zip((c.name for c in page_columns), page_rows[i]))
                         if page.raw_rows is not None:
                             self.raw_docs[key_str] = page.raw_rows[i]
                         self.row_order.append(key_str)
@@ -2175,6 +2187,7 @@ class DbMan(App):
                 self.row_keys = {}
                 self.raw_docs = {}
                 self.row_values = {}
+                self.source_values = {}
                 self.columns_by_name = {}
                 self.auto_column_widths = {}
                 self.fit_column_widths = {}
@@ -2858,7 +2871,7 @@ class DbMan(App):
         if not self.provider.is_filterable(self.current_type):
             self.notify("Filtering not available for this item", severity="error")
             return
-        if self._is_computed(column_name):
+        if self._is_dbman_column(column_name):
             self.notify(f"'{column_name}' is computed by dbman - the database can't filter on it; try / to search", severity="error")
             return
         current_filter = self.filters.get(column_name, "")
@@ -2924,7 +2937,7 @@ class DbMan(App):
         if not self.provider.capabilities.sort_column or not self.provider.is_sortable(self.current_type):
             self.notify("Sorting not available for this item", severity="error")
             return
-        if self._is_computed(column_name):
+        if self._is_dbman_column(column_name):
             self.notify(f"'{column_name}' is computed by dbman - the database can't sort on it", severity="error")
             return
         current = self.sort[0] if self.sort else None
@@ -2989,6 +3002,18 @@ class DbMan(App):
                     ("show e2e log", "The cursor row's latest e2e run output", table_actions.show_e2e_log),
                 ):
                     yield SystemCommand(f"dbman: {title}", help_text, partial(self._run_table_action, action))
+            for command in row_commands.read_bindings(self.view_settings.connection, self.current_item):
+                if not command.command:
+                    continue
+                for title, help_text, action in (
+                    (f"run {command.name}", f"Run `{command.command}` for the cursor row", table_actions.run_row_command),
+                    (f"stop {command.name}", f"Stop the cursor row's {command.name} run (its whole process group)",
+                     table_actions.stop_row_command),
+                    (f"{command.name} log", f"The cursor row's latest {command.name} output",
+                     table_actions.show_row_command_log),
+                ):
+                    yield SystemCommand(f"dbman: {title}", help_text,
+                                        partial(self._run_table_action, partial(action, name=command.name)))
             if hasattr(self.provider, "create_worktree"):
                 yield SystemCommand(
                     "dbman: create worktree",
@@ -3014,8 +3039,8 @@ class DbMan(App):
         ctx = table_actions.TableContext(self)
         self.run_worker(action(ctx), group="row-action")
 
-    def cursor_row_key(self):
-        """The provider RowKey under the grid's cursor - the record in Form
+    def _cursor_row_str(self):
+        """The grid's string row key under the cursor - the record in Form
         mode too, since the form is the grid's cursor row. Read from the
         main screen, so it works while the command palette is still up."""
         try:
@@ -3024,8 +3049,20 @@ class DbMan(App):
             return None
         if not table.row_count:
             return None
-        row_id = list(table.rows.values())[table.cursor_coordinate.row].key.value
-        return self.row_keys.get(row_id)
+        return list(table.rows.values())[table.cursor_coordinate.row].key.value
+
+    def cursor_row_key(self):
+        """The provider RowKey under the grid's cursor."""
+        return self.row_keys.get(self._cursor_row_str())
+
+    def cursor_source_values(self):
+        """Every column's value (hidden ones too) in the cursor row."""
+        return self.source_values.get(self._cursor_row_str())
+
+    def confirm_screen(self, message, button_label):
+        """A ConfirmScreen, for table actions (which can't import this
+        module: run as a script, it's __main__)."""
+        return ConfirmScreen(message, button_label)
 
     def show_text(self, title, text):
         """A read-only page of text (a server log), scrolled to the end."""
@@ -3948,15 +3985,22 @@ class DbMan(App):
         column = self.columns_by_name.get(column_name)
         return column is not None and column.source == computed.SOURCE
 
+    def _is_dbman_column(self, column_name):
+        """Made by dbman (a computed or row-command status column), so
+        the provider can't filter or sort on it."""
+        column = self.columns_by_name.get(column_name)
+        return column is not None and column.source in (computed.SOURCE, row_commands.SOURCE)
+
     def _computed_names(self, item):
         return {b.name for b in computed.read_bindings(self.view_settings.connection, item)}
 
-    def _with_computed_columns(self, item, columns, rows, notify=True):
+    def _with_computed_columns(self, item, columns, rows, notify=True, row_keys=None):
         """A fetched page as dbman's table (table_model.source_table): the
         provider's columns stamped with this connection's name, then item's
-        computed columns. A broken binding or function never fails the
-        load: it's reported once per load as a warning and the cells show
-        computed.ERROR_VALUE."""
+        computed columns, then one status column per row command
+        (row_commands.apply_status; `row_keys` says which row is which). A
+        broken binding or function never fails the load: it's reported once
+        per load as a warning and the cells show computed.ERROR_VALUE."""
         try:
             bindings = computed.read_bindings(self.view_settings.connection, item)
         except Exception as e:
@@ -3966,6 +4010,12 @@ class DbMan(App):
         columns, rows, errors = table_model.source_table(
             columns, rows, self.view_settings.connection, bindings,
         )
+        commands = row_commands.read_bindings(self.view_settings.connection, item)
+        if commands:
+            columns, rows, status_errors = row_commands.apply_status(
+                columns, rows, row_keys or [], commands, self.view_settings.connection, item,
+            )
+            errors += status_errors
         if notify:
             for message in errors:
                 self.notify(message, severity="warning")
@@ -3989,6 +4039,7 @@ class DbMan(App):
                         )
                         page_columns, rows = self._with_computed_columns(
                             self.current_item, page.columns, page.rows, notify=False,
+                            row_keys=page.row_keys,
                         )
                         columns = [c.name for c in page_columns]
                     with open(filename, 'w', newline='') as f:

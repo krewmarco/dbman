@@ -11,17 +11,21 @@ from rich.cells import cell_len
 from rich.text import Text
 
 import computed
+import row_commands
 
 # Header marks for where a column comes from (Column.source,
 # Column.primary_key), so a table mixing sources reads at a glance.
 KEY_GLYPH = "🔑"
 COMPUTED_GLYPH = "⚡"
+PROCESS_GLYPH = "▶"  # a row command's status (row_commands.py)
 
 
 def column_glyph(col) -> str:
     """The header mark for `col`, or "". A computed column is never a key."""
     if getattr(col, "source", None) == computed.SOURCE:
         return COMPUTED_GLYPH
+    if getattr(col, "source", None) == row_commands.SOURCE:
+        return PROCESS_GLYPH
     if getattr(col, "primary_key", False):
         return KEY_GLYPH
     return ""

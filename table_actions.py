@@ -18,6 +18,7 @@ import browser
 import dev_servers
 import e2e
 import processes
+import row_commands
 
 PAGE_SIZE = 500
 
@@ -72,6 +73,10 @@ class TableContext:
         # Captured now: an action can outlive the cursor staying put (a dev
         # server takes a minute to come up).
         self.row_key = app.cursor_row_key()
+        self.row_values = app.cursor_source_values()
+        # The saved connection name - what dbman.sqlite's per-item config
+        # (computed columns, row commands) is keyed by.
+        self.connection = app.view_settings.connection
 
     def notify(self, message, severity="information", timeout=None):
         if timeout is None:
@@ -128,6 +133,9 @@ class TableContext:
             fn()
         else:
             self.app.call_from_thread(fn)
+
+    async def confirm(self, message: str, button_label: str) -> bool:
+        return bool(await self.app.push_screen_wait(self.app.confirm_screen(message, button_label)))
 
     def show_text(self, title: str, text: str):
         self.app.show_text(title, text)
@@ -475,3 +483,80 @@ async def open_pr(ctx: TableContext):
         ctx.notify(f"Could not open in browser: {e}", severity="error")
         return
     ctx.notify("Opened PR in browser")
+
+
+# ---- row commands (row_commands.py) ----
+
+def _row_command_target(ctx: TableContext, name: str):
+    """(binding, row_id), or None after saying why not."""
+    binding = row_commands.get_binding(ctx.connection, ctx.item, name)
+    if binding is None or not binding.command:
+        ctx.notify(f"Row command {name!r} is gone or has no command", severity="error")
+        return None
+    if ctx.row_key is None or ctx.row_key.value is None or ctx.row_values is None:
+        ctx.notify("No row selected", severity="error")
+        return None
+    return binding, row_commands.row_id(ctx.row_key)
+
+
+async def run_row_command(ctx: TableContext, name: str):
+    """Run a row command for the cursor row: render it, ask first if the
+    template hasn't been approved (or changed since), spawn it, and report
+    how it ended. The status column follows along."""
+    target = _row_command_target(ctx, name)
+    if target is None:
+        return
+    binding, row = target
+    try:
+        rendered = row_commands.render(binding.command, ctx.row_values)
+        cwd = row_commands.resolve_cwd(binding.cwd, ctx.row_values)
+    except ValueError as e:
+        ctx.notify(f"Can't run {name}: {e}", severity="error")
+        return
+    if not binding.approved:
+        ok = await ctx.confirm(
+            f"Run this command? It runs again without asking until it's changed.\n\n"
+            f"template:  {binding.command}\nthis row:  {rendered}\nin:        {cwd}",
+            "Run",
+        )
+        if not ok:
+            return
+        row_commands.approve(ctx.connection, ctx.item, name, binding.command)
+    try:
+        run = row_commands.start(ctx.connection, ctx.item, binding, row, ctx.row_values)
+    except Exception as e:
+        ctx.notify(f"Can't run {name}: {e}", severity="error")
+        return
+    ctx.reload()
+    ctx.notify(f"{name}: $ {run.command}")
+    await asyncio.to_thread(row_commands.wait, run)
+    ctx.reload()
+    if run.status == row_commands.OK:
+        ctx.notify(f"{name}: ok\n{processes.file_tail(run.log_path, 3)}")
+    elif run.status == row_commands.FAILED:
+        ctx.notify(f"{name}: failed ({run.code})\n{processes.file_tail(run.log_path, 8)}",
+                   severity="error", timeout=15)
+
+
+def _latest_run(ctx: TableContext, name: str):
+    if ctx.row_key is None or ctx.row_key.value is None:
+        return None
+    return row_commands.get(ctx.connection, ctx.item, name, row_commands.row_id(ctx.row_key))
+
+
+async def stop_row_command(ctx: TableContext, name: str):
+    run = _latest_run(ctx, name)
+    if run is None or not run.active:
+        ctx.notify(f"No {name} run going on this row", severity="error")
+        return
+    await asyncio.to_thread(row_commands.stop, run)
+    ctx.reload()
+    ctx.notify(f"Stopped {name}")
+
+
+async def show_row_command_log(ctx: TableContext, name: str):
+    run = _latest_run(ctx, name)
+    if run is None:
+        ctx.notify(f"{name} hasn't run on this row", severity="error")
+        return
+    ctx.show_text(f"{name} · {run.status} · {run.log_path}", processes.log_tail(run.log_path, 300))
