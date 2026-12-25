@@ -21,6 +21,9 @@ round trip, so it's cached for PR_CACHE_SECONDS; `r` drops that cache
 (Provider.reload). Without a GitHub remote or a token, the PR columns stay
 empty and nothing else changes.
 
+E2E (phase 4): `e2e` is the worktree's latest test run from e2e.py
+(running / passed / failed), started from the command palette.
+
 Cleanup (phase 3): `d` on a row stops its dev server and removes its
 worktree, and on a merged row also deletes the local and origin branches -
 but only when every commit on them is in the merged PR (see plan_cleanup).
@@ -45,6 +48,7 @@ from typing import Optional
 from sqlalchemy.pool import StaticPool
 
 import dev_servers
+import e2e
 
 from .base import Column, ColumnOption, RowKey, RowPage
 from .sqlalchemy_provider import SqlAlchemyProvider
@@ -72,6 +76,7 @@ _COLUMNS = [
     ("blocks", "INTEGER"),
     ("server", "TEXT"),
     ("server_status", "TEXT"),
+    ("e2e", "TEXT"),
 ]
 
 SERVER_STATUS_OPTIONS = (
@@ -612,6 +617,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 dev_servers.open_url(server.url, open_path)
                 if server and server.status == dev_servers.RUNNING else "",
                 server.status if server else "",
+                self._e2e_status(b.worktree_path),
             ))
         # Newest activity first among siblings, then depth-first so each
         # branch sits right under the one it's built on (the grid's tree
@@ -635,6 +641,11 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         self._servers = by_branch
         self._branches = {b.name: b for b in branches}
         self._picked = picked
+
+    @staticmethod
+    def _e2e_status(worktree_path) -> str:
+        run = e2e.get(worktree_path) if worktree_path else None
+        return run.status if run else ""
 
     def _execute(self, sql: str) -> None:
         with self.engine.begin() as conn:

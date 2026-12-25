@@ -63,6 +63,7 @@ class Settings:
     exclude_ports: tuple = (5173,)
     open_path: str = ""
     ready_timeout: int = 60
+    e2e_command: str = ""  # empty: asked for on the first run (e2e.py)
     # From dev_server_branches: this branch's own port, used exactly, and
     # the ports other branches have pinned, which the pick skips.
     port: Optional[int] = None
@@ -228,11 +229,12 @@ class DevServers:
         s = Settings()
         with self.meta.read() as conn:
             row = conn and conn.execute(
-                "SELECT serve_command, install_command, port_base, exclude_ports, open_path, ready_timeout"
-                " FROM dev_server_settings WHERE connection = ?", (connection,),
+                "SELECT serve_command, install_command, port_base, exclude_ports, open_path, ready_timeout,"
+                " e2e_command FROM dev_server_settings WHERE connection = ?", (connection,),
             ).fetchone()
         if row:
-            serve, install, base, exclude, open_path, timeout = row
+            serve, install, base, exclude, open_path, timeout, e2e_command = row
+            s.e2e_command = e2e_command or ""
             s.serve_command = serve or ""
             s.install_command = install or ""
             s.port_base = base or s.port_base
@@ -280,6 +282,14 @@ class DevServers:
                 "INSERT INTO dev_server_branches (connection, branch, port) VALUES (?, ?, ?)"
                 " ON CONFLICT(connection, branch) DO UPDATE SET port = excluded.port",
                 (connection, branch, port),
+            )
+
+    def set_e2e_command(self, connection: str, command: str) -> None:
+        with self.meta.write() as conn:
+            conn.execute("INSERT OR IGNORE INTO connections (name) VALUES (?)", (connection,))
+            conn.execute("INSERT OR IGNORE INTO dev_server_settings (connection) VALUES (?)", (connection,))
+            conn.execute(
+                "UPDATE dev_server_settings SET e2e_command = ? WHERE connection = ?", (command, connection),
             )
 
     def set_serve_command(self, connection: str, command: str) -> None:
