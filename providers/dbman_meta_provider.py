@@ -44,6 +44,16 @@ from .sqlalchemy_provider import SqlAlchemyProvider
 # what dbman did. Editing them would only make them lie.
 _READ_ONLY = {
     "connections": {"id", "created_at", "last_used_at"},
+    # The Chrome window dbman opens urls in (browser.py): an edited id
+    # would only be replaced by a new window on the next open.
+    "workspace": {"id", "browser_window_id"},
+    # dev_servers.py's registry of live processes: an edited pid or port
+    # would point stop at the wrong process. Deleting a row is allowed - it
+    # forgets the server without stopping it.
+    "dev_servers": {
+        "worktree_path", "connection", "branch", "port", "pid", "pgid", "url",
+        "command", "log_path", "started_at", "status",
+    },
 }
 
 # Columns whose values carry credentials.
@@ -86,6 +96,29 @@ def mask_url(url):
     if not isinstance(url, str):
         return url
     return split_url_secret(url)[0]
+
+
+def _normalize_dev_server_setting(column: str, value):
+    """Numbers must be positive whole numbers and exclude_ports a list of
+    ports, stored as "5173, 5180" - dev_servers.Settings would otherwise
+    silently fall back to its defaults."""
+    text_value = str(value if value is not None else "").strip()
+    if column in ("port_base", "ready_timeout"):
+        if not text_value:
+            return None
+        if not text_value.isdigit() or int(text_value) <= 0:
+            raise ValueError(f"{column} must be a positive whole number")
+        if column == "port_base" and int(text_value) >= 65536:
+            raise ValueError("port_base must be a port (1-65535)")
+        return int(text_value)
+    if column == "open_path":
+        # Stored the way it's used, so what's in the grid is what's opened.
+        from dev_servers import normalize_open_path
+        return normalize_open_path(value) or None
+    if column == "exclude_ports":
+        from dev_servers import parse_ports
+        return ", ".join(str(p) for p in parse_ports(text_value))
+    return value
 
 
 class DbmanMetaProvider(SqlAlchemyProvider):
@@ -152,6 +185,23 @@ class DbmanMetaProvider(SqlAlchemyProvider):
                 computed.compile_expression(text)
                 text = str(computed.parse_expression(text))
             return text or None
+        if name == "dev_server_settings":
+            return _normalize_dev_server_setting(column, value)
+        if name == "dev_server_branches" and column == "port":
+            text_value = str(value if value is not None else "").strip()
+            if not text_value:
+                return None
+            if not text_value.isdigit() or not 0 < int(text_value) < 65536:
+                raise ValueError("port must be a port (1-65535)")
+            return int(text_value)
+        if name == "dev_server_branches" and column == "serve_command":
+            return str(value or "").strip() or None
+        if name == "workspace" and column == "browser":
+            from browser import normalize_browser
+            return normalize_browser(value)
+        if name == "workspace" and column == "browser_window":
+            from browser import normalize_window
+            return normalize_window(value)
         return value
 
     # ---- Provider methods, routed through the hooks ----
