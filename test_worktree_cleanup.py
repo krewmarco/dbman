@@ -7,6 +7,7 @@ Each test builds a fresh repo with a bare `origin` in a temp dir; the merged
 PRs are faked with real commit shas from that repo. No network.
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -260,6 +261,16 @@ class CreateWorktreeTest(Base):
         self.assertEqual(git(self.wt("feat/b"), "branch", "--show-current"), "feat/b")
         # The provider knows at once, for a dev server start right after.
         self.assertEqual(p.dev_server_target("work", "table", RowKey("feat/b")).worktree_path, path)
+
+    def test_detached_worktrees_elsewhere_are_ignored(self):
+        # branch-review's throwaway copies live in $TMPDIR, detached.
+        self.branch("feat/a", worktree=True)
+        self.branch("feat/b")
+        review = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, review, True)
+        git(self.repo, "worktree", "add", "--detach", os.path.join(review, "copy"), "feat/a")
+        p = self.connect()
+        self.assertEqual(p.suggest_worktree_path("feat/b"), str(self.wt("feat/b")))
 
     def test_outside_the_repo_when_there_are_none(self):
         self.branch("feat/b")

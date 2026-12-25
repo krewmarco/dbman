@@ -29,6 +29,11 @@ worktree, and on a merged row also deletes the local and origin branches -
 but only when every commit on them is in the merged PR (see plan_cleanup).
 A worktree can be created for a row from the command palette.
 
+Claude sessions: `claude` names the Claude Code conversations that worked
+on each branch (claude_sessions.py reads them from ~/.claude), with the
+best one's id and resume directory beside it for a row command to launch;
+the `claude_sessions` table lists every session, one row each.
+
 Stacks: `parent` is the branch this one is built on (infer_parents), rows
 are stored in tree order (tree_order), and `branch` declares
 Column.tree_parent so the grid indents each branch under its parent.
@@ -47,6 +52,7 @@ from typing import Optional
 
 from sqlalchemy.pool import StaticPool
 
+import claude_sessions
 import dev_servers
 import e2e
 
@@ -55,6 +61,7 @@ from .sqlalchemy_provider import SqlAlchemyProvider
 
 SCHEME = "worktrees://"
 WORK_TABLE = "work"
+SESSIONS_TABLE = "claude_sessions"
 PR_CACHE_SECONDS = 60
 STALE_DAYS = 30
 STALE_SUFFIX = " · stale"
@@ -77,7 +84,39 @@ _COLUMNS = [
     ("server", "TEXT"),
     ("server_status", "TEXT"),
     ("e2e", "TEXT"),
+    # The branch's Claude Code sessions (claude_sessions.summary), and the
+    # best one's id and resume directory - for a row command, which reads
+    # hidden columns too. With no session, claude_cwd is the worktree, so
+    # the same command can start one there.
+    ("claude", "TEXT"),
+    ("claude_size", "TEXT"),  # the best session's context ("182k" tokens)
+    ("claude_idle", "TEXT"),  # since its last activity ("3h")
+    ("claude_session", "TEXT"),
+    ("claude_cwd", "TEXT"),
+    ("path", "TEXT"),  # the worktree, absolute ("worktree" is relative to the root)
 ]
+
+# One row per Claude Code session run in the repo or its worktrees.
+_SESSION_COLUMNS = [
+    ("session", "TEXT PRIMARY KEY"),
+    ("title", "TEXT"),
+    ("live", "TEXT"),       # status of a running claude for it, else ""
+    ("size", "TEXT"),       # context a resume re-reads, in tokens ("182k")
+    ("idle", "TEXT"),       # since its last activity ("3h")
+    ("branch", "TEXT"),     # the branch it was last on
+    ("branches", "TEXT"),   # every branch it touched, most lines first
+    ("prs", "TEXT"),        # PRs it linked
+    ("started", "TEXT"),
+    ("active", "TEXT"),
+    ("continued_in", "TEXT"),
+    ("cwd", "TEXT"),        # where `claude --resume` finds it
+]
+
+LIVE_OPTIONS = (
+    ColumnOption("busy", "yellow"),
+    ColumnOption("idle", "green"),
+    ColumnOption("running", "green"),
+)
 
 SERVER_STATUS_OPTIONS = (
     ColumnOption(dev_servers.INSTALLING, "yellow"),
@@ -328,6 +367,16 @@ def parse_github_remote(url: str) -> Optional[tuple]:
     return (m.group(1), m.group(2)) if m else None
 
 
+def _local_time(iso: str) -> str:
+    """A session line's UTC timestamp as local `YYYY-MM-DD HH:MM`, like `updated`."""
+    if not iso:
+        return ""
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return iso
+
+
 def parse_worktrees(porcelain: str) -> list:
     """`git worktree list --porcelain` -> [(path, branch or None)]."""
     out = []
@@ -412,6 +461,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         self._servers: dict = {}    # branch -> dev_servers.Server
         self._branches: dict = {}   # branch -> Branch, from the last refresh
         self._picked: dict = {}     # branch -> its PullRequest or None
+        self.sessions_error: Optional[str] = None
 
         self.capabilities = replace(
             self.capabilities,
@@ -423,8 +473,9 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             delete_row=True,  # d: put a branch away / clean it up, see plan_cleanup
             open_in_browser=True,  # space on a row opens its server, else its PR
         )
-        cols = ", ".join(f'"{n}" {t}' for n, t in _COLUMNS)
-        self._execute(f"CREATE TABLE {WORK_TABLE} ({cols})")
+        for table, columns in ((WORK_TABLE, _COLUMNS), (SESSIONS_TABLE, _SESSION_COLUMNS)):
+            cols = ", ".join(f'"{n}" {t}' for n, t in columns)
+            self._execute(f"CREATE TABLE {table} ({cols})")
         for name, (body, _) in _VIEWS.items():
             self._execute(f"CREATE VIEW {name} AS {body}")
         self.refresh()
@@ -592,6 +643,9 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         now = time.time()
         default = self.default_branch
         picked = {b.name: pick_pr(prs.get(b.name, [])) for b in branches}
+        sessions = self._scan_sessions(branches)
+        pr_branches = {pr.number: name for name, items in prs.items() for pr in items}
+        claude_by_branch = claude_sessions.by_branch(sessions, pr_branches)
         parents = infer_parents(branches, picked, default)
         rows, urls, worktrees, by_branch = [], {}, {}, {}
         for b in branches:
@@ -618,6 +672,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 if server and server.status == dev_servers.RUNNING else "",
                 server.status if server else "",
                 self._e2e_status(b.worktree_path),
+                *self._claude_cells(claude_by_branch.get(b.name, []), b.worktree_path, now),
+                b.worktree_path or "",
             ))
         # Newest activity first among siblings, then depth-first so each
         # branch sits right under the one it's built on (the grid's tree
@@ -636,11 +692,54 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             if rows:
                 marks = ", ".join("?" for _ in _COLUMNS)
                 conn.exec_driver_sql(f"INSERT INTO {WORK_TABLE} VALUES ({marks})", rows)
+            conn.exec_driver_sql(f"DELETE FROM {SESSIONS_TABLE}")
+            session_rows = self._session_rows(sessions, now)
+            if session_rows:
+                marks = ", ".join("?" for _ in _SESSION_COLUMNS)
+                conn.exec_driver_sql(f"INSERT INTO {SESSIONS_TABLE} VALUES ({marks})", session_rows)
         self._pr_urls = urls
         self._worktrees = worktrees
         self._servers = by_branch
         self._branches = {b.name: b for b in branches}
         self._picked = picked
+
+    def _scan_sessions(self, branches: list) -> list:
+        """This repo's Claude Code sessions; none (and the reason, for the
+        definition pane) if ~/.claude can't be read - never a failed load."""
+        try:
+            sessions = claude_sessions.scan(self.root, [b.worktree_path for b in branches])
+            self.sessions_error = None
+            return sessions
+        except Exception as e:
+            self.sessions_error = str(e)
+            return []
+
+    @staticmethod
+    def _claude_cells(items: list, worktree_path: Optional[str], now: float) -> tuple:
+        """(claude, claude_size, claude_idle, claude_session, claude_cwd)
+        for a branch's row."""
+        if not items:
+            return "", "", "", "", worktree_path or ""
+        best = items[0]
+        return (claude_sessions.summary(items), claude_sessions.size_text(best.context),
+                claude_sessions.idle_text(best.active, now), best.id, best.cwd)
+
+    @staticmethod
+    def _session_rows(sessions: list, now: float) -> list:
+        superseded = claude_sessions.superseded_ids(sessions)
+        rows = []
+        for s in sessions:
+            rows.append((
+                s.id, s.title, s.live,
+                claude_sessions.size_text(s.context), claude_sessions.idle_text(s.active, now),
+                s.last_branch,
+                ", ".join(b for b, _ in s.branches.most_common()),
+                ", ".join(f"#{n}" for n in sorted(s.prs)),
+                _local_time(s.started), _local_time(s.active),
+                s.continued_in if s.id in superseded else "",
+                s.cwd,
+            ))
+        return rows
 
     @staticmethod
     def _e2e_status(worktree_path) -> str:
@@ -654,7 +753,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
     # ---- Provider interface ----
 
     def list_tables(self) -> list:
-        return [WORK_TABLE]
+        return [WORK_TABLE, SESSIONS_TABLE]
 
     def list_views(self) -> list:
         return list(_VIEWS)
@@ -668,30 +767,32 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
     def is_sortable(self, item_type: str) -> bool:
         return item_type in ("table", "view")
 
-    def _decorate(self, columns: list) -> list:
+    def _decorate(self, columns: list, name: str) -> list:
+        sessions = name == SESSIONS_TABLE
+        key = "session" if sessions else "branch"
         out = []
         for c in columns:
             options = {
                 "pr_state": PR_STATE_OPTIONS, "state": STATE_OPTIONS,
-                "server_status": SERVER_STATUS_OPTIONS,
+                "server_status": SERVER_STATUS_OPTIONS, "live": LIVE_OPTIONS,
             }.get(c.name, ())
             out.append(replace(
-                c, read_only=True, options=options, primary_key=c.name == "branch",
-                tree_parent="parent" if c.name == "branch" else None,
+                c, read_only=True, options=options, primary_key=c.name == key,
+                tree_parent="parent" if c.name == "branch" and not sessions else None,
             ))
         return out
 
     def get_schema(self, name, item_type) -> list:
-        return self._decorate(super().get_schema(name, item_type))
+        return self._decorate(super().get_schema(name, item_type), name)
 
     def get_page(self, name, item_type, filters, cursor, page_size, sort=None) -> RowPage:
         if cursor is None:
             self.refresh()  # a fresh load rescans; paging reads the snapshot
         page = super().get_page(name, item_type, filters, cursor, page_size, sort)
-        page.columns = self._decorate(page.columns)
+        page.columns = self._decorate(page.columns, name)
         # The branch is the row's identity in every table and view (views
-        # have no rowid to key on anyway).
-        i = [c.name for c in page.columns].index("branch")
+        # have no rowid to key on anyway); a session's is its id.
+        i = [c.name for c in page.columns].index("session" if name == SESSIONS_TABLE else "branch")
         page.row_keys = [RowKey(row[i]) for row in page.rows]
         return page
 
@@ -706,10 +807,13 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             lines.append(f"-- PRs: {self.github[0]}/{self.github[1]}, cached {PR_CACHE_SECONDS}s (r refetches)")
         if name in _VIEWS:
             lines.append(f"-- {_VIEWS[name][1]}")
+        if name == SESSIONS_TABLE:
+            lines.append(f"-- Claude Code sessions from {claude_sessions.claude_home()}/projects"
+                         + (f", last scan failed: {self.sessions_error}" if self.sessions_error else ""))
         return "\n".join(lines) + "\n\n" + super().get_definition(name, item_type)
 
     def can_open_row(self, name, item_type) -> bool:
-        return True
+        return name != SESSIONS_TABLE
 
     def get_row_url(self, name, item_type, row_key: RowKey) -> str:
         """The running dev server (plus open_path), else the PR."""
@@ -727,7 +831,7 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
     # ---- dev servers (dev_servers.py does the work) ----
 
     def supports_dev_servers(self, name, item_type) -> bool:
-        return True
+        return name != SESSIONS_TABLE  # its rows are sessions, not branches
 
     def dev_server_target(self, name, item_type, row_key: RowKey) -> dev_servers.Target:
         branch = row_key.value
@@ -871,9 +975,13 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         return f"{branch}: " + ", ".join(done)
 
     def describe_delete_row(self, name, item_type, row_key: RowKey) -> str:
+        if name == SESSIONS_TABLE:
+            raise ValueError("Claude sessions are read-only here")
         return self.plan_cleanup(row_key.value).describe(self.root)
 
     def delete_row(self, name, item_type, row_key: RowKey) -> str:
+        if name == SESSIONS_TABLE:
+            raise ValueError("Claude sessions are read-only here")
         return self.cleanup(row_key.value)
 
     def suggest_worktree_path(self, branch: str) -> str:
@@ -881,8 +989,11 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         other worktrees if they share a folder (hgf2: .claude/worktrees),
         else a sibling folder outside the repo - one inside it would show up
         as untracked files in the main checkout unless it's gitignored."""
-        others = [p for p, _ in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain"))
-                  if os.path.realpath(p) != os.path.realpath(self.root)]
+        # Branch worktrees only: a detached one (branch-review's throwaway
+        # copies in $TMPDIR) would add a second folder and send every new
+        # worktree to the fallback.
+        others = [p for p, b in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain"))
+                  if b is not None and os.path.realpath(p) != os.path.realpath(self.root)]
         parents = {os.path.dirname(p) for p in others}
         folder = parents.pop() if len(parents) == 1 else f"{self.root}-worktrees"
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
