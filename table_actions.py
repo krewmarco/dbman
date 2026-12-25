@@ -17,6 +17,7 @@ from typing import Optional
 import browser
 import dev_servers
 import e2e
+import processes
 
 PAGE_SIZE = 500
 
@@ -218,7 +219,7 @@ async def _new_worktree(ctx: TableContext, title: str, install: bool) -> Optiona
             code = await asyncio.to_thread(dev_servers.run_install, path, settings.install_command, log_path)
             if code:
                 ctx.notify(f"{settings.install_command} failed ({code}), see {log_path}\n"
-                           f"{dev_servers.file_tail(log_path)}", severity="error")
+                           f"{processes.file_tail(log_path)}", severity="error")
             else:
                 ctx.notify(f"{branch}: {settings.install_command} done")
     return path
@@ -395,7 +396,7 @@ async def show_e2e_log(ctx: TableContext):
     if run is None:
         return
     ctx.show_text(f"{run.branch} e2e · {run.status} · {run.log_path}",
-                  dev_servers.file_tail(run.log_path, 300) or "(empty)")
+                  processes.file_tail(run.log_path, 300) or "(empty)")
 
 
 def parse_port(text: str) -> tuple:

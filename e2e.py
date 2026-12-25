@@ -16,11 +16,11 @@ One run at a time per connection: every worktree's dev server shares the
 same backend (hgf2's auth and sync proxies, one Postgres), so two suites
 writing at once would fail each other's tests.
 
-Independent of any provider, like dev_servers.py.
+Independent of any provider, like dev_servers.py; the process mechanics
+are processes.py's.
 """
 import os
 import re
-import signal
 import subprocess
 import threading
 import time
@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from dev_servers import LOG_DIR, _slug, file_tail
+import processes
 
 RUNNING = "running"
 
@@ -100,18 +100,14 @@ def start(connection: str, branch: str, worktree_path: str, command: str, url: s
         full = command.replace("{url}", url)
         if extra_args.strip():
             full += " " + extra_args.strip()
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        log_path = LOG_DIR / f"{_slug(connection)}-{_slug(branch)}-e2e.log"
+        log_path = processes.log_path(connection, branch, "e2e")
         run = Run(connection, branch, worktree_path, full, url, log_path)
-        with open(log_path, "w") as log:
-            log.write(f"$ PW_BASE_URL={url} {full}\n")
-            log.flush()
-            run.proc = subprocess.Popen(
-                full, shell=True, cwd=worktree_path, start_new_session=True,
-                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        with processes.open_log(log_path) as log:
+            run.proc = processes.spawn(
+                full, worktree_path, log, echo=f"PW_BASE_URL={url} {full}",
                 # CI=1: Playwright's list reporter instead of the live one,
                 # and no HTML report server left open at the end.
-                env={**os.environ, "PW_BASE_URL": url, "CI": "1"},
+                env={"PW_BASE_URL": url, "CI": "1"},
             )
         _runs[worktree_path] = run
         return run
@@ -119,7 +115,7 @@ def start(connection: str, branch: str, worktree_path: str, command: str, url: s
 
 def wait(run: Run) -> Run:
     """Block until the run ends; sets and returns its final status."""
-    code = run.proc.wait()
+    code = processes.wait(run.proc)
     if run.stopped:
         run.status = "stopped"
     else:
@@ -137,17 +133,7 @@ def stop(run: Run, grace: float = 5) -> None:
     if not run.active or run.proc is None:
         return
     run.stopped = True
-    try:
-        os.killpg(run.proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        run.proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(run.proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    processes.kill_group(run.proc.pid, run.proc.pid, grace)
 
 
 def stop_all() -> None:
@@ -157,4 +143,4 @@ def stop_all() -> None:
 
 
 def result_tail(run: Run, lines: int = 8) -> str:
-    return file_tail(run.log_path, lines)
+    return processes.file_tail(run.log_path, lines)

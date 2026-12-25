@@ -12,16 +12,15 @@ Deliberately independent of any provider: a caller hands over a `Target`
 back. GitWorkspaceProvider is the only caller today; this is meant to
 become a provider hook (#25) that works on any connection.
 
-Servers are started in their own session (`start_new_session`), so they
+Servers are started in their own session (processes.spawn), so they
 outlive dbman, don't see the TUI's signals, and stop kills the whole
-process group - `npm run dev` and the Vite it spawns, not just npm.
+process group - `npm run dev` and the Vite it spawns, not just npm. The
+process mechanics live in processes.py; this module is the policy: ports,
+readiness over HTTP, the persistent registry.
 """
 import os
 import re
-import signal
 import socket
-import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -30,19 +29,14 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from meta_db import MetaDb
-
-LOG_DIR = Path(tempfile.gettempdir()) / "dbman-dev-servers"
-STOP_GRACE_SECONDS = 5
+from processes import LOG_DIR, STOP_GRACE_SECONDS, file_tail, group_alive  # noqa: F401 (re-exported)
+import processes
 _PORT_SCAN = 200  # how far above port_base to look for a free port
 
 INSTALLING, STARTING, RUNNING = "installing", "starting", "running"
 # States that hold their port: a new server never gets it while one of these does.
 ACTIVE = (INSTALLING, STARTING, RUNNING)
 
-# Processes this dbman started. A child that exits stays a zombie until it's
-# waited on, and a zombie still answers kill(pid, 0) - so liveness checks
-# reap through Popen.poll() first, which also yields the exit code.
-_children: dict = {}
 # Worktrees whose install step is running in this process. An `installing`
 # row nobody here is working on was left by a dbman that quit mid-install.
 _installing: set = set()
@@ -172,32 +166,6 @@ def http_ready(port: int) -> bool:
         except (OSError, ValueError):
             continue
     return False
-
-
-def group_alive(pid: Optional[int], pgid: Optional[int]) -> tuple:
-    """(any process of the group still running, exit code of `pid` if this
-    dbman started it and it has exited)."""
-    code = None
-    child = _children.get(pid)
-    if child is not None:
-        code = child.poll()
-    if not pgid:
-        return False, code
-    try:
-        os.killpg(pgid, 0)
-        return True, code
-    except ProcessLookupError:
-        return False, code
-    except PermissionError:
-        return True, code  # exists, but not ours to signal - someone reused the id
-
-
-def _slug(text: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", text or "").strip("-") or "x"
-
-
-def _exited(code) -> str:
-    return f"exited ({code})" if code is not None else "exited"
 
 
 class DevServers:
@@ -359,7 +327,7 @@ class DevServers:
             return s.status
         alive, code = group_alive(s.pid, s.pgid)
         if not alive:
-            return _exited(code)
+            return processes.exited(code)
         return RUNNING if s.port and port_open(s.port) else STARTING
 
     # ---- lifecycle ----
@@ -397,8 +365,7 @@ class DevServers:
 
         port = self.pick_port(settings)
         command = settings.serve_command.replace("{port}", str(port))
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        log_path = LOG_DIR / f"{_slug(target.connection)}-{_slug(target.branch)}.log"
+        log_path = processes.log_path(target.connection, target.branch)
         needs_install = bool(settings.install_command) and not os.path.isdir(os.path.join(path, "node_modules"))
         server = Server(
             worktree_path=path, connection=target.connection, branch=target.branch, port=port,
@@ -410,30 +377,18 @@ class DevServers:
         self._put(server)
         on_change(server)
 
-        with open(log_path, "w") as log:
+        with processes.open_log(log_path) as log:
             if needs_install:
-                log.write(f"$ {settings.install_command}\n")
-                log.flush()
                 _installing.add(path)
                 try:
-                    code = subprocess.run(
-                        settings.install_command, shell=True, cwd=path,
-                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                    ).returncode
+                    code = processes.run(settings.install_command, path, log)
                 finally:
                     _installing.discard(path)
                 if code != 0:
                     self._set_status(server, f"install failed ({code})")
                     on_change(server)
                     return server
-            log.write(f"$ {command}\n")
-            log.flush()
-            proc = subprocess.Popen(
-                command, shell=True, cwd=path, start_new_session=True,
-                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                env={**os.environ, "PORT": str(port)},
-            )
-        _children[proc.pid] = proc
+            proc = processes.spawn(command, path, log, env={"PORT": str(port)})
         # A new session's leader is its own process group.
         server.pid = server.pgid = proc.pid
         server.status = STARTING
@@ -448,7 +403,7 @@ class DevServers:
                 return server
             alive, code = group_alive(server.pid, server.pgid)
             if not alive:
-                self._set_status(server, _exited(code))
+                self._set_status(server, processes.exited(code))
                 on_change(server)
                 return server
             time.sleep(0.5)
@@ -460,26 +415,7 @@ class DevServers:
         return server
 
     def _kill(self, server: Server) -> None:
-        if not server.pgid:
-            return
-        try:
-            os.killpg(server.pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            return  # the group id was reused by someone else's processes
-        deadline = time.monotonic() + STOP_GRACE_SECONDS
-        while time.monotonic() < deadline:
-            if not group_alive(server.pid, server.pgid)[0]:
-                break
-            time.sleep(0.1)
-        else:
-            try:
-                os.killpg(server.pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        group_alive(server.pid, server.pgid)  # reap our child
-        _children.pop(server.pid, None)
+        processes.kill_group(server.pid, server.pgid)
 
     def stop(self, worktree_path: str) -> Optional[Server]:
         """SIGTERM the process group, SIGKILL after STOP_GRACE_SECONDS, and
@@ -497,34 +433,13 @@ class DevServers:
 def run_install(path: str, command: str, log_path: Path) -> int:
     """Run an install command in a worktree, output to `log_path`. Blocking.
     Returns its exit code."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "w") as log:
-        log.write(f"$ {command}\n")
-        log.flush()
-        return subprocess.run(
-            command, shell=True, cwd=path,
-            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        ).returncode
+    with processes.open_log(log_path) as log:
+        return processes.run(command, path, log)
 
 
 def install_log_path(connection: str, branch: str) -> Path:
-    return LOG_DIR / f"{_slug(connection)}-{_slug(branch)}-install.log"
-
-
-def file_tail(path, lines: int = 5) -> str:
-    try:
-        with open(path, errors="replace") as f:
-            return "".join(f.readlines()[-lines:]).strip()
-    except OSError:
-        return ""
+    return processes.log_path(connection, branch, "install")
 
 
 def log_tail(server: Server, lines: int = 200) -> str:
-    if not server.log_path:
-        return "(no log)"
-    try:
-        with open(server.log_path, errors="replace") as f:
-            text = f.readlines()[-lines:]
-    except OSError as e:
-        return f"(can't read {server.log_path}: {e})"
-    return "".join(text) or "(empty)"
+    return processes.log_tail(server.log_path, lines)
