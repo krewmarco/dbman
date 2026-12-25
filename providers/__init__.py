@@ -28,6 +28,10 @@ def create_provider(db_url: str, name: str = None) -> Provider:
         from .github_provider import GitHubProvider
         return GitHubProvider(db_url)
 
+    if db_url.startswith("worktrees://"):
+        from .git_workspace_provider import GitWorkspaceProvider
+        return GitWorkspaceProvider(db_url)
+
     if db_url.startswith("csv://"):
         from .csv_provider import CsvProvider
         return CsvProvider(db_url, name)

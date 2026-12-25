@@ -1718,6 +1718,7 @@ class DbMan(App):
         if not self.current_item:
             return
         cleared = 0
+        self.provider.reload()
         if self.current_type in ("table", "view"):
             cleared = computed.clear_caches(self.view_settings.connection, self.current_item)
         self.load_item(self.current_item, self.current_type)
@@ -3934,7 +3935,7 @@ def _build_arg_parser():
     )
     parser.add_argument(
         "connection", nargs="?", default=None,
-        help="A sqlite path/URL, postgresql://, mysql://, couchdb://, or notion:// "
+        help="A sqlite path/URL, postgresql://, mysql://, couchdb://, notion://, github://, csv:// or worktrees:// "
              "connection string, or the name of a previously-saved connection. "
              "Omit to reconnect to the last-used connection.",
     )

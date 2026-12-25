@@ -54,6 +54,10 @@ OPTION_STYLES = {
     "purple": "medium_purple",
     "pink": "hot_pink",
     "red": "red",
+    # Not Notion colors: emphasis for states that matter less (GitWorkspace-
+    # Provider's merged/stale branches).
+    "dim": "dim",
+    "dim_italic": "dim italic",
 }
 
 

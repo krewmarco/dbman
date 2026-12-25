@@ -207,6 +207,11 @@ class Provider(ABC):
         for providers with capabilities.lookup_plugin = True."""
         raise NotImplementedError
 
+    def reload(self) -> None:
+        """Drop anything cached, so the next get_page reads fresh. Called by
+        `r` (not by focus-in refreshes); a no-op for providers that cache
+        nothing. GitWorkspaceProvider caches its PR fetch."""
+
     def get_row_url(self, name: str, item_type: str, row_key: RowKey) -> str:
         """A URL that opens this row for full viewing/editing in its native
         app (e.g. a Notion page's own share link). Only relevant/implemented
