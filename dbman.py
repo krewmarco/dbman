@@ -157,7 +157,7 @@ class ShortcutsScreen(ModalScreen):
                 " m: Cycle View / Form / Diagram mode\n"
                 " r: Reload current table/view from the database (also clears computed\n"
                 "    columns' @functools.cache memos)\n"
-                " c: Switch connection (pick from dbman.sqlite, j/k + enter)\n"
+                " c: Switch connection (pick from dbman.sqlite, j/k + enter; / search, J/K reorder)\n"
                 " ?: Toggle this Shortcuts panel\n"
                 " ctrl+p: Open Textual's command palette; 'dbman: sample rows' there\n"
                 "    narrows the table to a random N or N% of the filtered rows\n"
@@ -743,15 +743,34 @@ class UnhideColumnScreen(ModalScreen):
             self.dismiss(None)
 
 class ConnectionListItem(ListItem):
-    def __init__(self, name: str, is_current: bool) -> None:
-        super().__init__(Label(f" {name} {'(current)' if is_current else ''}"))
+    def __init__(self, name: str, kind: str, is_current: bool) -> None:
+        label = Text(f" {name}")
+        label.append(f"  {kind}", style="dim")
+        if is_current:
+            label.append("  (current)", style="italic")
+        super().__init__(Label(label))
         self.connection_name = name
+        self.kind = kind
+
 
 class ConnectionSwitcherScreen(ModalScreen):
     """A modal listing every connection saved in dbman.sqlite (workspace.py),
     for fast switching without restarting the app - see 'c'/action_switch_
     connection. Enter (ListView's native binding) dismisses with the chosen
     connection name; Escape cancels with None.
+
+    The list is in `connections.sort_order` order. J/K move the highlighted
+    connection down/up and persist the new order through `on_reorder`
+    straight away (one small dbman.sqlite write), the same J/K that moves a
+    row in the grid. '/' opens a search box that narrows the list as you
+    type, matching the name or the provider kind (`notion`, `csv`, ...) as a
+    fragment with wildcards - virtual_table.cell_matches, the semantics of
+    every on-screen search. Enter in the box switches to the highlighted
+    match, so `/` + a few letters + enter is the fast path. Escape in the box
+    goes back to the list (putting the box away if it's empty), and a second
+    Escape closes. Non-matching rows are hidden *and* disabled rather than
+    removed: ListView's cursor skips disabled items, and rebuilding it would
+    need the awaited clear() dance the sidebar does (see _rebuild_sidebar).
 
     j/k need an explicit local BINDINGS entry here rather than relying on
     DbMan's own app-level j/k -> focused-widget dispatch (the mechanism the
@@ -761,10 +780,17 @@ class ConnectionSwitcherScreen(ModalScreen):
     moment a ModalScreen is on top of the stack) - otherwise typing "d" into
     a modal's Input would trigger DbMan's unrelated delete_item action.
     ListView's own native up/down bindings still work (they're bound on the
-    focused widget itself, inside the modal's own DOM), just not j/k."""
+    focused widget itself, inside the modal's own DOM), just not j/k. While
+    the search box has focus it takes printable keys itself, so j/k/J/K
+    type; up/down still move the list."""
     BINDINGS = [
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
+        Binding("down", "cursor_down", "Down", show=False),
+        Binding("up", "cursor_up", "Up", show=False),
+        Binding("J", "move(1)", "Move down", show=False),
+        Binding("K", "move(-1)", "Move up", show=False),
+        Binding("slash", "search", "Search", show=False),
     ]
     CSS = """
     ConnectionSwitcherScreen {
@@ -775,43 +801,130 @@ class ConnectionSwitcherScreen(ModalScreen):
         background: $panel;
         border: thick $primary;
         padding: 1 2;
-        width: 50;
+        width: 60;
         height: auto;
         max-height: 80%;
     }
-    #connection-dialog Label {
+    #connection-title {
         margin-bottom: 1;
         text-style: bold;
+    }
+    #connection-search {
+        display: none;
+        margin-bottom: 1;
     }
     #connection-list {
         height: auto;
         max-height: 20;
     }
+    #connection-empty {
+        display: none;
+        color: $text-muted;
+    }
+    #connection-hint {
+        margin-top: 1;
+        color: $text-muted;
+    }
     """
 
-    def __init__(self, names: list[str], current_name: str) -> None:
+    def __init__(self, connections: list[tuple[str, str]], current_name: str, on_reorder=None) -> None:
         super().__init__()
-        self.names = names
+        self.connections = connections
         self.current_name = current_name
+        self.on_reorder = on_reorder
 
     def compose(self) -> ComposeResult:
         with Vertical(id="connection-dialog"):
-            yield Label("Switch connection")
+            yield Label("Switch connection", id="connection-title")
+            yield Input(placeholder="search name or provider", id="connection-search")
             with ListView(id="connection-list"):
-                for name in self.names:
-                    yield ConnectionListItem(name, name == self.current_name)
+                for name, kind in self.connections:
+                    yield ConnectionListItem(name, kind, name == self.current_name)
+            yield Label("No matching connections", id="connection-empty")
+            hint = "/ search  enter switch  esc close"
+            if self.on_reorder is not None:
+                hint = "/ search  J/K reorder  enter switch  esc close"
+            yield Label(hint, id="connection-hint")
+
+    def _list(self) -> ListView:
+        return self.query_one("#connection-list", ListView)
+
+    def _search(self) -> Input:
+        return self.query_one("#connection-search", Input)
 
     def on_mount(self):
-        list_view = self.query_one("#connection-list", ListView)
+        list_view = self._list()
         list_view.focus()
-        if self.current_name in self.names:
-            list_view.index = self.names.index(self.current_name)
+        names = [name for name, _ in self.connections]
+        if self.current_name in names:
+            list_view.index = names.index(self.current_name)
 
     def action_cursor_down(self):
-        self.query_one("#connection-list", ListView).action_cursor_down()
+        self._list().action_cursor_down()
 
     def action_cursor_up(self):
-        self.query_one("#connection-list", ListView).action_cursor_up()
+        self._list().action_cursor_up()
+
+    def action_search(self):
+        search = self._search()
+        search.display = True
+        search.focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self._apply_search(event.value)
+
+    def _apply_search(self, term: str) -> None:
+        list_view = self._list()
+        first = None
+        for index, item in enumerate(list_view.children):
+            hit = cell_matches(item.connection_name, term) or cell_matches(item.kind, term)
+            item.display = hit
+            item.disabled = not hit
+            if hit and first is None:
+                first = index
+        self.query_one("#connection-empty").display = first is None
+        # Land on the first match, the one enter takes: keeping a still-
+        # visible earlier highlight would make enter's target depend on
+        # where the cursor happened to be before typing.
+        list_view.index = first
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        item = self._list().highlighted_child
+        if isinstance(item, ConnectionListItem) and not item.disabled:
+            self.dismiss(item.connection_name)
+
+    def action_move(self, step: int) -> None:
+        """Swap the highlighted connection with its nearest *visible*
+        neighbour, so a move under a search acts on what's on screen and
+        hidden connections keep their place relative to each other."""
+        if self.on_reorder is None:
+            return
+        list_view = self._list()
+        item = list_view.highlighted_child
+        if not isinstance(item, ConnectionListItem):
+            return
+        items = list(list_view.children)
+        index = items.index(item)
+        neighbour = None
+        i = index + step
+        while 0 <= i < len(items):
+            if not items[i].disabled:
+                neighbour = items[i]
+                break
+            i += step
+        if neighbour is None:
+            return
+        if step > 0:
+            list_view.move_child(item, after=neighbour)
+        else:
+            list_view.move_child(item, before=neighbour)
+        list_view.index = list(list_view.children).index(item)
+        try:
+            self.on_reorder([child.connection_name for child in list_view.children])
+        except Exception as e:
+            self.notify(f"Couldn't save the order: {e}", severity="error")
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         event.stop()
@@ -819,6 +932,12 @@ class ConnectionSwitcherScreen(ModalScreen):
             self.dismiss(event.item.connection_name)
 
     def key_escape(self) -> None:
+        search = self._search()
+        if search.has_focus:
+            if not search.value:
+                search.display = False
+            self._list().focus()
+            return
         self.dismiss(None)
 
 def _json_error(text):
@@ -1744,12 +1863,12 @@ class DbMan(App):
     def action_switch_connection(self):
         if self.workspace is None:
             return
-        names = self.workspace.list_connections()
-        if len(names) < 2:
+        connections = self.workspace.list_connection_kinds()
+        if len(connections) < 2:
             self.notify("No other saved connections to switch to", severity="warning")
             return
         self.push_screen(
-            ConnectionSwitcherScreen(names, self.workspace_name),
+            ConnectionSwitcherScreen(connections, self.workspace_name, self.workspace.set_connection_order),
             self._on_switch_connection_selected,
         )
 
