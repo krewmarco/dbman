@@ -20,6 +20,20 @@ it (paging forward reads the same snapshot). The PR half is the only network
 round trip, so it's cached for PR_CACHE_SECONDS; `r` drops that cache
 (Provider.reload). Without a GitHub remote or a token, the PR columns stay
 empty and nothing else changes.
+
+E2E (phase 4): `e2e` is the worktree's latest test run from e2e.py
+(running / passed / failed), started from the command palette.
+
+Cleanup (phase 3): `d` on a row stops its dev server and removes its
+worktree, and on a merged row also deletes the local and origin branches -
+but only when every commit on them is in the merged PR (see plan_cleanup).
+A worktree can be created for a row from the command palette.
+
+Stacks: `parent` is the branch this one is built on (infer_parents), rows
+are stored in tree order (tree_order), and `branch` declares
+Column.tree_parent so the grid indents each branch under its parent.
+`blocks` counts the unfinished branches stacked on top of one: the bottom
+of a tall stack is what to land first.
 """
 import os
 import re
@@ -34,6 +48,7 @@ from typing import Optional
 from sqlalchemy.pool import StaticPool
 
 import dev_servers
+import e2e
 
 from .base import Column, ColumnOption, RowKey, RowPage
 from .sqlalchemy_provider import SqlAlchemyProvider
@@ -49,6 +64,7 @@ _PR_LIMIT = 300  # most recently updated PRs considered, besides every open one
 # (name, SQLite type). `branch` is the key: one row per branch.
 _COLUMNS = [
     ("branch", "TEXT PRIMARY KEY"),
+    ("parent", "TEXT"),
     ("worktree", "TEXT"),
     ("pr", "TEXT"),
     ("pr_state", "TEXT"),
@@ -57,8 +73,10 @@ _COLUMNS = [
     ("dirty", "INTEGER"),
     ("updated", "TEXT"),
     ("state", "TEXT"),
+    ("blocks", "INTEGER"),
     ("server", "TEXT"),
     ("server_status", "TEXT"),
+    ("e2e", "TEXT"),
 ]
 
 SERVER_STATUS_OPTIONS = (
@@ -117,6 +135,10 @@ _VIEWS = {
         "SELECT * FROM work WHERE pr_state = 'merged'",
         "PR merged, but the branch (or its worktree) still exists: the cleanup list",
     ),
+    "stacked": (
+        "SELECT * FROM work WHERE parent != '' OR blocks > 0",
+        "Branches built on another branch, and the branches they're built on",
+    ),
     "running": (
         "SELECT * FROM work WHERE server_status IN ('installing', 'starting', 'running')",
         "Branches with a dev server up or on its way",
@@ -136,6 +158,44 @@ class Branch:
     behind: Optional[int] = None
     dirty: Optional[int] = None
     updated: Optional[int] = None  # committer date of the tip, unix seconds
+    tip: str = ""             # commit sha
+    # Shas of the commits ahead of the base (None: no base to count from).
+    commits: Optional[frozenset] = None
+
+
+@dataclass
+class CleanupPlan:
+    """What `d` will do to one branch, in order (GitWorkspaceProvider.plan_cleanup)."""
+    branch: str
+    merged: bool = False
+    server: Optional[object] = None      # dev_servers.Server to stop
+    worktree_path: Optional[str] = None  # worktree to remove
+    delete_local: bool = False
+    delete_remote: bool = False
+    forget_remote_ref: bool = False      # origin already deleted it; drop the stale ref
+
+    def steps(self, root: str = "") -> list:
+        out = []
+        if self.server:
+            port = f" (:{self.server.port})" if self.server.port else ""
+            out.append(f"stop dev server{port}")
+        if self.worktree_path:
+            shown = os.path.relpath(self.worktree_path, root) if root else self.worktree_path
+            out.append(f"remove worktree {shown}")
+        if self.delete_local:
+            out.append("delete local branch")
+        if self.delete_remote:
+            out.append(f"delete origin/{self.branch}")
+        return out
+
+    def describe(self, root: str = "") -> str:
+        lines = [f"Clean up {self.branch}?" if self.merged else f"Put {self.branch} away?"]
+        lines += [f"  • {s}" for s in self.steps(root)]
+        if not self.merged:
+            lines.append("Its branches are kept: it isn't merged.")
+        elif not self.delete_remote:
+            lines.append(f"origin/{self.branch} is already gone.")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -143,6 +203,8 @@ class PullRequest:
     number: int
     state: str  # draft | open | merged | closed
     url: str
+    base: str = ""  # baseRefName: the branch it merges into
+    head: str = ""  # headRefOid: the PR's last commit (for a merged PR, what was merged)
 
 
 def derive_state(branch: Branch, pr: Optional[PullRequest], is_default: bool, now: float) -> str:
@@ -169,6 +231,94 @@ def derive_state(branch: Branch, pr: Optional[PullRequest], is_default: bool, no
     if branch.updated is not None and now - branch.updated > STALE_DAYS * 86400:
         state += STALE_SUFFIX
     return state
+
+
+def infer_parents(branches: list, prs: dict, default: Optional[str]) -> dict:
+    """branch name -> the branch it's built on, "" for one built on the
+    default branch (or on nothing we can tell).
+
+    An open PR's base wins: it's what the author declared, and GitHub keeps
+    it right after a squash merge (the child is retargeted), where git
+    ancestry goes wrong. Otherwise git: the nearest other branch whose tip is
+    among this branch's commits ahead of the base, nearest meaning the one
+    with the most commits of its own. Branches sharing a tip are siblings,
+    not parent and child, since neither is built on the other.
+
+    `prs` is branch name -> its picked PullRequest (or None). Cycles (two
+    PRs based on each other) are cut where they close."""
+    by_tip: dict = {}
+    for b in branches:
+        if b.tip and b.commits:
+            by_tip.setdefault(b.tip, []).append(b)
+    parents = {}
+    for b in branches:
+        if b.name == default:
+            continue
+        pr = prs.get(b.name)
+        if pr and pr.state in ("open", "draft") and pr.base:
+            parents[b.name] = "" if pr.base == default else pr.base
+            continue
+        best = None
+        for sha in b.commits or ():
+            if sha == b.tip:
+                continue
+            for c in by_tip.get(sha, ()):
+                if c.name == default or c.tip == b.tip:
+                    continue
+                if best is None or (len(c.commits), best.name) > (len(best.commits), c.name):
+                    best = c
+        parents[b.name] = best.name if best else ""
+    for name in parents:
+        seen = {name}
+        node = parents[name]
+        while node:
+            if node in seen:
+                parents[name] = ""  # cut the loop here
+                break
+            seen.add(node)
+            node = parents.get(node, "")
+    return parents
+
+
+def tree_order(names: list, parents: dict, default: Optional[str]) -> list:
+    """`names` (already in sibling order, newest first) depth-first: the
+    default branch, then each stack's root followed by what's built on it.
+    A parent that isn't a row (a PR based on a branch with no row here)
+    makes its children roots."""
+    present = set(names)
+    children: dict = {}
+    roots = []
+    for n in names:
+        p = parents.get(n, "")
+        if p and p in present:
+            children.setdefault(p, []).append(n)
+        else:
+            roots.append(n)
+    roots.sort(key=lambda n: n != default)  # stable: keeps newest-first
+    out = []
+
+    def walk(n):
+        out.append(n)
+        for c in children.get(n, ()):
+            walk(c)
+    for r in roots:
+        walk(r)
+    return out
+
+
+def count_blocked(parents: dict, done: set) -> dict:
+    """branch -> how many branches stacked above it (transitively) are
+    still unfinished, i.e. not in `done`."""
+    blocks = {n: 0 for n in parents}
+    for n in parents:
+        if n in done:
+            continue
+        p, seen = parents.get(n, ""), {n}
+        while p and p not in seen:
+            seen.add(p)
+            blocks[p] = blocks.get(p, 0) + 1
+            p = parents.get(p, "")
+    return blocks
 
 
 def parse_github_remote(url: str) -> Optional[tuple]:
@@ -210,7 +360,7 @@ def _pr_state(node) -> str:
     return "draft" if node.get("isDraft") else "open"
 
 
-_PR_FIELDS = "number headRefName state isDraft url isCrossRepository"
+_PR_FIELDS = "number headRefName baseRefName headRefOid state isDraft url isCrossRepository"
 _PR_QUERY = f"""
 query($o: String!, $n: String!, $after: String) {{
   repository(owner: $o, name: $n) {{
@@ -260,6 +410,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         self._pr_urls: dict = {}
         self._worktrees: dict = {}  # branch -> absolute worktree path
         self._servers: dict = {}    # branch -> dev_servers.Server
+        self._branches: dict = {}   # branch -> Branch, from the last refresh
+        self._picked: dict = {}     # branch -> its PullRequest or None
 
         self.capabilities = replace(
             self.capabilities,
@@ -267,7 +419,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             # in memory and vanish on restart.
             create_definition=False, create_table=False, delete_item=False,
             truncate_column=False, diagram=False, lookup_plugin=False,
-            add_row=False, delete_row=False,
+            add_row=False,
+            delete_row=True,  # d: put a branch away / clean it up, see plan_cleanup
             open_in_browser=True,  # space on a row opens its server, else its PR
         )
         cols = ", ".join(f'"{n}" {t}' for n, t in _COLUMNS)
@@ -315,19 +468,19 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         """Every local branch, plus origin branches with an open PR and no
         local checkout."""
         local = {}
-        fmt = "%(refname:lstrip=2)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:unix)"
+        fmt = "%(refname:lstrip=2)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:unix)\t%(objectname)"
         for line in self._git(self.root, "for-each-ref", f"--format={fmt}", "refs/heads").splitlines():
-            name, upstream, track, date = line.split("\t")
+            name, upstream, track, date, tip = line.split("\t")
             local[name] = Branch(
                 name=name, upstream=bool(upstream) and track != "[gone]",
-                updated=int(date) if date else None,
+                updated=int(date) if date else None, tip=tip,
             )
         remote = {}
-        fmt = "%(refname:lstrip=3)\t%(committerdate:unix)"
+        fmt = "%(refname:lstrip=3)\t%(committerdate:unix)\t%(objectname)"
         for line in self._git(self.root, "for-each-ref", f"--format={fmt}", "refs/remotes/origin").splitlines():
-            name, date = line.split("\t")
+            name, date, tip = line.split("\t")
             if name != "HEAD" and name not in local and name in open_pr_branches:
-                remote[name] = Branch(name=name, remote_only=True, updated=int(date) if date else None)
+                remote[name] = Branch(name=name, remote_only=True, updated=int(date) if date else None, tip=tip)
 
         root = Path(self.root)
         for path, branch in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain")):
@@ -347,13 +500,16 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
     def _fill_counts(self, b: Branch) -> None:
         ref = f"refs/remotes/origin/{b.name}" if b.remote_only else f"refs/heads/{b.name}"
         if self.base:
+            # The ahead side's shas, not just a count: infer_parents finds
+            # what a branch is built on among them. Still one call.
             try:
-                behind, ahead = self._git(
-                    self.root, "rev-list", "--left-right", "--count", f"{self.base}...{ref}",
-                ).split()
-                b.ahead, b.behind = int(ahead), int(behind)
-            except (RuntimeError, ValueError):
+                out = self._git(self.root, "rev-list", "--left-right", f"{self.base}...{ref}")
+            except RuntimeError:
                 pass
+            else:
+                lines = out.split()
+                commits = frozenset(line[1:] for line in lines if line.startswith(">"))
+                b.ahead, b.behind, b.commits = len(commits), len(lines) - len(commits), commits
         if b.worktree_path and os.path.isdir(b.worktree_path):
             try:
                 status = self._git(b.worktree_path, "status", "--porcelain")
@@ -412,7 +568,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 continue
             numbers.add(node["number"])
             prs.setdefault(node["headRefName"], []).append(
-                PullRequest(node["number"], _pr_state(node), node["url"]))
+                PullRequest(node["number"], _pr_state(node), node["url"], node.get("baseRefName") or "",
+                            node.get("headRefOid") or ""))
         # `open` came first in `nodes`; pick_pr wants newest-first among the
         # rest, which `recent` already is.
         self._prs, self.pr_error = prs, None
@@ -434,6 +591,8 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
             servers, open_path = {}, ""
         now = time.time()
         default = self.default_branch
+        picked = {b.name: pick_pr(prs.get(b.name, [])) for b in branches}
+        parents = infer_parents(branches, picked, default)
         rows, urls, worktrees, by_branch = [], {}, {}, {}
         for b in branches:
             server = servers.get(b.worktree_path) if b.worktree_path else None
@@ -441,23 +600,37 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 worktrees[b.name] = b.worktree_path
             if server:
                 by_branch[b.name] = server
-            pr = pick_pr(prs.get(b.name, []))
+            pr = picked[b.name]
             if pr:
                 urls[b.name] = pr.url
             updated = (datetime.fromtimestamp(b.updated).strftime("%Y-%m-%d %H:%M")
                        if b.updated is not None else "")
             rows.append((
-                b.name, b.worktree, f"#{pr.number}" if pr else "", pr.state if pr else "",
+                b.name, parents.get(b.name, ""), b.worktree,
+                f"#{pr.number}" if pr else "", pr.state if pr else "",
                 b.ahead, b.behind, b.dirty, updated,
                 derive_state(b, pr, b.name == default and not b.remote_only, now),
+                None,  # blocks, filled in below once every state is known
                 # The url only while it answers (a dead link is worse than
                 # none), and the one opening it leads to, open_path included:
                 # `o` and `y` on the cell must agree with space on the row.
                 dev_servers.open_url(server.url, open_path)
                 if server and server.status == dev_servers.RUNNING else "",
                 server.status if server else "",
+                self._e2e_status(b.worktree_path),
             ))
-        rows.sort(key=lambda r: r[7], reverse=True)  # newest activity first
+        # Newest activity first among siblings, then depth-first so each
+        # branch sits right under the one it's built on (the grid's tree
+        # indent needs exactly that order). No ORDER BY anywhere means rowid
+        # order, i.e. this one, until the user sorts.
+        names = [n for n, _ in _COLUMNS]
+        i_updated, i_state, i_blocks = names.index("updated"), names.index("state"), names.index("blocks")
+        rows.sort(key=lambda r: r[i_updated], reverse=True)
+        done = {r[0] for r in rows if r[i_state].split(STALE_SUFFIX)[0] in ("merged", "closed")}
+        blocks = count_blocked(parents, done)
+        by_name = {r[0]: r for r in rows}
+        rows = [by_name[n][:i_blocks] + (blocks.get(n, 0),) + by_name[n][i_blocks + 1:]
+                for n in tree_order(list(by_name), parents, default)]
         with self.engine.begin() as conn:
             conn.exec_driver_sql(f"DELETE FROM {WORK_TABLE}")
             if rows:
@@ -466,6 +639,13 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         self._pr_urls = urls
         self._worktrees = worktrees
         self._servers = by_branch
+        self._branches = {b.name: b for b in branches}
+        self._picked = picked
+
+    @staticmethod
+    def _e2e_status(worktree_path) -> str:
+        run = e2e.get(worktree_path) if worktree_path else None
+        return run.status if run else ""
 
     def _execute(self, sql: str) -> None:
         with self.engine.begin() as conn:
@@ -495,7 +675,10 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
                 "pr_state": PR_STATE_OPTIONS, "state": STATE_OPTIONS,
                 "server_status": SERVER_STATUS_OPTIONS,
             }.get(c.name, ())
-            out.append(replace(c, read_only=True, options=options, primary_key=c.name == "branch"))
+            out.append(replace(
+                c, read_only=True, options=options, primary_key=c.name == "branch",
+                tree_parent="parent" if c.name == "branch" else None,
+            ))
         return out
 
     def get_schema(self, name, item_type) -> list:
@@ -552,6 +735,184 @@ class GitWorkspaceProvider(SqlAlchemyProvider):
         if not path:
             raise ValueError(f"{branch} has no worktree to serve from")
         return dev_servers.Target(self.connection_name, path, branch)
+
+    # ---- worktree lifecycle (phase 3) ----
+
+    def plan_cleanup(self, branch: str) -> "CleanupPlan":
+        """What `d` would do to this branch's row, checked against the repo
+        as it is now. Raises ValueError, naming the reason, for anything it
+        won't do; nothing is changed either way.
+
+        Unmerged rows are only put away (server stopped, worktree removed):
+        their branches may hold the only copy of the work. Merged rows are
+        cleaned up completely - but a squash merge leaves the branch looking
+        unmerged to git, so deleting it takes `git branch -D`, and that's
+        only allowed when every commit on it is in the PR GitHub merged:
+        its tip is the PR's last commit, or an ancestor of it. Commits made
+        after the merge would exist nowhere else, so they refuse the whole
+        cleanup and are listed."""
+        b = self._branches.get(branch)
+        if b is None:
+            raise ValueError(f"{branch} isn't in the table any more - reload")
+        if branch == self.default_branch and not b.remote_only:
+            raise ValueError(f"{branch} is the default branch")
+        pr = self._picked.get(branch)
+        merged = bool(pr and pr.state == "merged")
+        plan = CleanupPlan(branch=branch, merged=merged)
+
+        path = self._live_worktree(branch)
+        if path and os.path.realpath(path) == os.path.realpath(self.root):
+            raise ValueError(f"{branch} is checked out in the main checkout - switch that to another branch first")
+        if path:
+            dirty = self._dirty_count(path)
+            if dirty:
+                raise ValueError(
+                    f"{dirty} uncommitted change{'s' if dirty != 1 else ''} in "
+                    f"{os.path.relpath(path, self.root)} - commit or discard them first")
+            plan.worktree_path = path
+        try:
+            server = self.dev_servers.get(path) if path else None
+        except Exception:
+            server = None
+        if server:
+            plan.server = server
+
+        if merged:
+            if not b.remote_only and self._ref_sha(f"refs/heads/{branch}"):
+                self._check_contained(pr, self._ref_sha(f"refs/heads/{branch}"), f"local {branch}")
+                plan.delete_local = True
+            remote_sha = self._remote_sha(branch)
+            if remote_sha:
+                self._check_contained(pr, remote_sha, f"origin/{branch}")
+                plan.delete_remote = True
+            elif self._ref_sha(f"refs/remotes/origin/{branch}"):
+                plan.forget_remote_ref = True  # GitHub deleted it; drop our stale copy
+
+        if not plan.steps():
+            raise ValueError(
+                f"nothing to do: {branch} has no worktree or dev server, and its branch is kept "
+                "because it isn't merged")
+        return plan
+
+    def _live_worktree(self, branch: str) -> Optional[str]:
+        for path, b in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain")):
+            if b == branch:
+                return path
+        return None
+
+    def _dirty_count(self, path: str) -> int:
+        if not os.path.isdir(path):
+            return 0  # folder already gone: `git worktree prune` territory
+        return len(self._git(path, "status", "--porcelain").splitlines())
+
+    def _ref_sha(self, ref: str) -> Optional[str]:
+        return self._git_or_none("rev-parse", "--verify", "--quiet", ref) or None
+
+    def _remote_sha(self, branch: str) -> Optional[str]:
+        """The branch's commit on origin as it is now - not our possibly
+        stale refs/remotes copy, since GitHub may have deleted it on merge.
+        One network round trip."""
+        out = self._git(self.root, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
+        line = out.strip().splitlines()[0] if out.strip() else ""
+        return line.split()[0] if line else None
+
+    def _check_contained(self, pr: "PullRequest", sha: str, label: str) -> None:
+        """Refuse unless every commit at `sha` is in the merged PR."""
+        if not pr.head:
+            raise ValueError(f"GitHub didn't report PR #{pr.number}'s last commit, so {label} can't be checked")
+        if sha == pr.head:
+            return
+        if self._git_or_none("cat-file", "-e", f"{pr.head}^{{commit}}") is None:
+            raise ValueError(
+                f"PR #{pr.number}'s last commit ({pr.head[:8]}) isn't in this repo, so {label} "
+                "can't be checked - run `git fetch` and try again")
+        if self._git_or_none("cat-file", "-e", f"{sha}^{{commit}}") is None:
+            raise ValueError(f"{label} is at {sha[:8]}, which isn't in this repo - run `git fetch` and try again")
+        if self._git_or_none("merge-base", "--is-ancestor", sha, pr.head) is not None:
+            return
+        extra = self._git(self.root, "log", "--format=  %h %s", f"{pr.head}..{sha}").rstrip()
+        count = len(extra.splitlines())
+        raise ValueError(
+            f"{label} has {count} commit{'s' if count != 1 else ''} that "
+            f"{'is' if count == 1 else 'are'}n't in merged PR "
+            f"#{pr.number}, and deleting it would lose them:\n{extra}")
+
+    def cleanup(self, branch: str) -> str:
+        """Carry out plan_cleanup's steps, re-planned now so nothing that
+        changed since the confirmation slips through. Stops at the first
+        failure, saying what was already done. Returns a summary. Blocking:
+        stopping a server waits for it, and deleting origin's branch is a
+        push."""
+        plan = self.plan_cleanup(branch)
+        done = []
+        try:
+            if plan.server:
+                self.dev_servers.stop(plan.server.worktree_path)
+                done.append("stopped its dev server")
+            if plan.worktree_path:
+                if os.path.isdir(plan.worktree_path):
+                    # No --force: git refuses untracked or modified files
+                    # (ignored ones, node_modules included, go with the folder).
+                    self._git(self.root, "worktree", "remove", plan.worktree_path)
+                else:
+                    self._git(self.root, "worktree", "prune")
+                done.append("removed its worktree")
+            if plan.delete_local:
+                self._git(self.root, "branch", "-D", branch)
+                done.append("deleted the local branch")
+            if plan.delete_remote:
+                self._git(self.root, "push", "origin", "--delete", branch)
+                done.append(f"deleted origin/{branch}")
+            elif plan.forget_remote_ref:
+                self._git(self.root, "branch", "-d", "-r", f"origin/{branch}")
+        except Exception as e:
+            so_far = (", ".join(done) + "; then ") if done else ""
+            raise RuntimeError(f"{branch}: {so_far}{e}")
+        return f"{branch}: " + ", ".join(done)
+
+    def describe_delete_row(self, name, item_type, row_key: RowKey) -> str:
+        return self.plan_cleanup(row_key.value).describe(self.root)
+
+    def delete_row(self, name, item_type, row_key: RowKey) -> str:
+        return self.cleanup(row_key.value)
+
+    def suggest_worktree_path(self, branch: str) -> str:
+        """Where a new worktree for `branch` would go: next to the repo's
+        other worktrees if they share a folder (hgf2: .claude/worktrees),
+        else a sibling folder outside the repo - one inside it would show up
+        as untracked files in the main checkout unless it's gitignored."""
+        others = [p for p, _ in parse_worktrees(self._git(self.root, "worktree", "list", "--porcelain"))
+                  if os.path.realpath(p) != os.path.realpath(self.root)]
+        parents = {os.path.dirname(p) for p in others}
+        folder = parents.pop() if len(parents) == 1 else f"{self.root}-worktrees"
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
+        return os.path.join(folder, slug)
+
+    def can_create_worktree(self, branch: str) -> bool:
+        b = self._branches.get(branch)
+        return b is not None and not b.worktree_path
+
+    def create_worktree(self, branch: str, path: str) -> str:
+        """`git worktree add` for a row without one. A branch that's only on
+        origin (an open PR) gets a local tracking branch. Returns the path."""
+        b = self._branches.get(branch)
+        if b is None:
+            raise ValueError(f"{branch} isn't in the table any more - reload")
+        if self._live_worktree(branch):
+            raise ValueError(f"{branch} already has a worktree")
+        path = os.path.abspath(os.path.expanduser(path))
+        if os.path.exists(path):
+            raise ValueError(f"{path} already exists")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if self._ref_sha(f"refs/heads/{branch}"):
+            self._git(self.root, "worktree", "add", path, branch)
+        else:
+            self._git(self.root, "worktree", "add", "--track", "-b", branch, path, f"origin/{branch}")
+        # Known now, not at the next refresh: start_dev_server goes straight
+        # on to serve from it.
+        self._worktrees[branch] = path
+        b.worktree_path = path
+        return path
 
     def update_cell(self, *args, **kwargs):
         raise ValueError("The git workspace table is read-only")

@@ -151,7 +151,11 @@ CREATE TABLE IF NOT EXISTS dev_server_settings (
     port_base INTEGER DEFAULT 5174,
     exclude_ports TEXT DEFAULT '5173',
     open_path TEXT,
-    ready_timeout INTEGER DEFAULT 60
+    ready_timeout INTEGER DEFAULT 60,
+    -- The branch's end-to-end tests, run in its worktree against its dev
+    -- server (url in $PW_BASE_URL and {url}). Empty: asked for, pre-filled
+    -- with a guess, the first time. (An ADDED_COLUMNS column.)
+    e2e_command TEXT
 );
 -- Per-branch overrides of dev_server_settings (v9). `port` pins the
 -- branch to one port - used exactly or not at all, since a browser's
@@ -302,8 +306,38 @@ def _open_initialized(path: Path) -> sqlite3.Connection:
             _upgrade_v9(conn)
         if _missing_tables(conn):
             _restore_tables(conn)
+        _restore_columns(conn)
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+# Plain nullable columns added to an existing table, as (table, column,
+# type). These need no schema version: every open adds whichever are missing
+# (_restore_columns), the way _restore_tables brings back a missing table.
+# So their order against numbered upgrades made on other branches can't
+# matter - a numbered step is only needed for what ALTER TABLE ADD COLUMN
+# can't do (a rename, a foreign key, a NOT NULL without a default). Each is
+# also in the CREATE TABLE above, for a fresh file.
+ADDED_COLUMNS = (
+    ("dev_server_settings", "e2e_command", "TEXT"),
+)
+
+
+def _restore_columns(conn: sqlite3.Connection) -> None:
+    by_table: dict = {}
+    for table, column, sql_type in ADDED_COLUMNS:
+        by_table.setdefault(table, []).append((column, sql_type))
+    for table, wanted in by_table.items():
+        present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        missing = [(c, t) for c, t in wanted if c not in present]
+        if present and missing:  # a missing table is _restore_tables' to rebuild
+            with _transaction(conn):
+                # Again under the write lock: another dbman may have just
+                # added them, and a second ADD COLUMN would fail.
+                present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for column, sql_type in wanted:
+                    if column not in present:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
 
 
 def _missing_tables(conn: sqlite3.Connection) -> set[str]:

@@ -411,6 +411,16 @@ class ConfirmScreen(ModalScreen):
         width: 40;
         height: auto;
     }
+    /* A list of what will happen (a cleanup plan) reads left-aligned. */
+    #confirm-dialog.multiline {
+        width: auto;
+        min-width: 40;
+        max-width: 90%;
+    }
+    #confirm-dialog.multiline Label {
+        text-align: left;
+        width: auto;
+    }
     Label {
         margin-bottom: 1;
         text-align: center;
@@ -429,8 +439,10 @@ class ConfirmScreen(ModalScreen):
         self.button_label = button_label
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="confirm-dialog"):
-            yield Label(self.message)
+        with Vertical(id="confirm-dialog", classes="multiline" if "\n" in self.message else ""):
+            # markup=False: messages carry user data (row labels, branch
+            # names) that may contain [brackets].
+            yield Label(self.message, markup=False)
             with Horizontal(id="confirm-buttons"):
                 yield Button("Cancel", id="cancel-confirm")
                 yield Button(self.button_label, variant="error", id="ok-confirm")
@@ -2049,6 +2061,9 @@ class DbMan(App):
         return True
 
     async def action_quit(self) -> None:
+        # e2e runs belong to this session (see e2e.py); dev servers don't.
+        import e2e
+        e2e.stop_all()
         self._flush_row_order_sync()
         self._save_workspace_session()
         await super().action_quit()
@@ -2218,7 +2233,12 @@ class DbMan(App):
                     # columns, themed by $dbman-key-column-background).
                     display_columns, display_rows, pinned = table_model.arrange(page_columns, page_rows, view_settings)
                     table_widget.fixed_columns = pinned
-                    column_widths = compute_column_widths(display_columns, display_rows, view_settings)
+                    # A tree column (Column.tree_parent) is drawn indented
+                    # under its parents. Only what's drawn: row_values and
+                    # everything reading them (copy, search, edit) keep the
+                    # plain value.
+                    shown_rows = table_model.indent_tree(page_columns, page_rows, display_columns, display_rows)
+                    column_widths = compute_column_widths(display_columns, shown_rows, view_settings)
                     self.column_widths = column_widths
                     # What each column *would* be without its override, so
                     # ColumnMetadataTable can show "auto (25)". The old
@@ -2226,16 +2246,16 @@ class DbMan(App):
                     # already has the override folded in - so it reported
                     # the override back as the auto width.
                     self.auto_column_widths = compute_column_widths(
-                        display_columns, display_rows, ViewSettings()
+                        display_columns, shown_rows, ViewSettings()
                     )
                     # Likewise "fit (87)": the width each column would get
                     # sized to its longest loaded value.
                     self.fit_column_widths = compute_column_widths(
-                        display_columns, display_rows,
+                        display_columns, shown_rows,
                         ViewSettings(fit=[c.name for c in display_columns]),
                     )
                     self.columns_by_name = {c.name: c for c in display_columns}
-                    rendered_rows = truncate_rows(display_columns, display_rows, column_widths)
+                    rendered_rows = truncate_rows(display_columns, shown_rows, column_widths)
                     # Paint enum-valued cells in their option colors. Must
                     # follow truncation - see cell_render.stylize_row.
                     no_color = set(view_settings.no_color)
@@ -3083,8 +3103,17 @@ class DbMan(App):
                     ("stop dev server", "Stop the cursor row's dev server (its whole process group)", table_actions.stop_dev_server),
                     ("show server log", "The last lines of the cursor row's dev server log", table_actions.show_server_log),
                     ("pin dev server port", "Always run the cursor row's branch on one port", table_actions.pin_dev_server_port),
+                    ("run e2e here", "Run the e2e tests in the cursor row's worktree, against its own dev server", table_actions.run_e2e),
+                    ("stop e2e run", "Stop the cursor row's e2e run (the runner and its browsers)", table_actions.stop_e2e),
+                    ("show e2e log", "The cursor row's latest e2e run output", table_actions.show_e2e_log),
                 ):
                     yield SystemCommand(f"dbman: {title}", help_text, partial(self._run_table_action, action))
+            if hasattr(self.provider, "create_worktree"):
+                yield SystemCommand(
+                    "dbman: create worktree",
+                    "Check out the cursor row's branch in a new worktree, then run the install command",
+                    partial(self._run_table_action, table_actions.create_worktree),
+                )
             if hasattr(self.provider, "pr_url"):
                 yield SystemCommand(
                     "dbman: open PR", "Open the cursor row's pull request in the browser",
@@ -3214,22 +3243,47 @@ class DbMan(App):
         if row_key is None or row_key.value is None:
             self.notify("Cannot delete this row", severity="error")
             return
-        name, item_type = self.current_item, self.current_type
+        name, item_type, provider = self.current_item, self.current_type, self.provider
         # Best-effort label for the confirm dialog: the first visible
         # column's value (title/PK-ish, since providers order that first).
         row_vals = self.row_values.get(row_id_str, {})
         label = next(iter(row_vals.values()), None) if row_vals else None
-        msg = f"Delete row '{label}'?" if label else "Delete this row?"
+        default_msg = f"Delete row '{label}'?" if label else "Delete this row?"
+
+        # Both halves run off the UI thread: a provider's confirmation can
+        # need I/O to plan (GitWorkspaceProvider checks the remote), and its
+        # delete can take seconds (stopping a server, a push, a Notion call).
+        def still_here():
+            return self.provider is provider and (self.current_item, self.current_type) == (name, item_type)
+
+        def plan():
+            try:
+                msg = provider.describe_delete_row(name, item_type, row_key) or default_msg
+            except Exception as e:
+                self.call_from_thread(self.notify, f"Can't delete: {e}", severity="error", timeout=10)
+                return
+            self.call_from_thread(self.push_screen, ConfirmScreen(msg, "Delete"), on_confirm)
 
         def on_confirm(do_delete):
             if do_delete:
-                try:
-                    self.provider.delete_row(name, item_type, row_key)
-                    self.notify("Row deleted")
-                    self.load_item(self.current_item, self.current_type)
-                except Exception as e:
-                    self.notify(f"Delete failed: {e}", severity="error")
-        self.push_screen(ConfirmScreen(msg, "Delete"), on_confirm)
+                self.run_worker(delete, thread=True, group="row-delete")
+
+        def delete():
+            try:
+                summary = provider.delete_row(name, item_type, row_key)
+            except Exception as e:
+                self.call_from_thread(self.notify, f"Delete failed: {e}", severity="error", timeout=10)
+                summary = None
+                failed = True
+            else:
+                failed = False
+            if not failed:
+                self.call_from_thread(self.notify, summary or "Row deleted")
+            # Reloaded after a failure too: a cleanup that stopped part way
+            # has still changed things.
+            self.call_from_thread(lambda: still_here() and self.load_item(name, item_type))
+
+        self.run_worker(plan, thread=True, group="row-delete")
 
     def action_cursor_down(self):
         if self.focused:

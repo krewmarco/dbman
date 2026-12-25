@@ -16,6 +16,7 @@ from typing import Optional
 
 import browser
 import dev_servers
+import e2e
 
 PAGE_SIZE = 500
 
@@ -71,8 +72,11 @@ class TableContext:
         # server takes a minute to come up).
         self.row_key = app.cursor_row_key()
 
-    def notify(self, message, severity="information"):
-        self.app.notify(message, severity=severity)
+    def notify(self, message, severity="information", timeout=None):
+        if timeout is None:
+            self.app.notify(message, severity=severity)
+        else:
+            self.app.notify(message, severity=severity, timeout=timeout)
 
     def matching_rows(self, filters: dict) -> tuple[list, list]:
         """(columns, rows) of every row `filters` match, across all pages -
@@ -188,10 +192,70 @@ def _target(ctx: TableContext):
         return None
 
 
+async def _new_worktree(ctx: TableContext, title: str, install: bool) -> Optional[str]:
+    """Ask where, create the cursor row's worktree, optionally install.
+    Returns the path, or None (cancelled, or failed and said why)."""
+    branch = ctx.row_key.value
+    provider = ctx.provider
+    path = await ctx.prompt(
+        title, provider.suggest_worktree_path(branch),
+        lambda text: (text.strip(), None) if text.strip() else (None, "Enter a folder"),
+    )
+    if path is None:
+        return None
+    try:
+        path = await asyncio.to_thread(provider.create_worktree, branch, path)
+    except Exception as e:
+        ctx.notify(f"Can't create the worktree: {e}", severity="error")
+        return None
+    ctx.reload()
+    ctx.notify(f"{branch} → {path}")
+    if install:
+        settings = provider.dev_servers.settings(provider.connection_name, branch)
+        if settings.install_command:
+            log_path = dev_servers.install_log_path(provider.connection_name, branch)
+            ctx.notify(f"Running {settings.install_command} in {branch}...")
+            code = await asyncio.to_thread(dev_servers.run_install, path, settings.install_command, log_path)
+            if code:
+                ctx.notify(f"{settings.install_command} failed ({code}), see {log_path}\n"
+                           f"{dev_servers.file_tail(log_path)}", severity="error")
+            else:
+                ctx.notify(f"{branch}: {settings.install_command} done")
+    return path
+
+
+async def create_worktree(ctx: TableContext):
+    """A worktree for the cursor row's branch, then its install command."""
+    if ctx.row_key is None or ctx.row_key.value is None:
+        ctx.notify("No row selected", severity="error")
+        return
+    branch = ctx.row_key.value
+    if not ctx.provider.can_create_worktree(branch):
+        ctx.notify(f"{branch} already has a worktree", severity="error")
+        return
+    await _new_worktree(ctx, f"New worktree for {branch}:", install=True)
+
+
 async def start_dev_server(ctx: TableContext):
     """Start the cursor row's dev server on a free port. The first time on
     a connection, the serve command is asked for (seeded with a guess) and
-    saved - dbman never runs a command nobody has seen."""
+    saved - dbman never runs a command nobody has seen. A row without a
+    worktree is offered one first."""
+    await _start_server(ctx)
+
+
+async def _start_server(ctx: TableContext):
+    """start_dev_server's body. Returns the server if it came up running,
+    else None (cancelled, refused, or failed - each already said why)."""
+    if (ctx.row_key is not None and ctx.row_key.value is not None
+            and hasattr(ctx.provider, "can_create_worktree")
+            and ctx.provider.can_create_worktree(ctx.row_key.value)):
+        # No install here: start runs it when node_modules is missing, and
+        # shows it as the server's `installing` status.
+        made = await _new_worktree(
+            ctx, f"{ctx.row_key.value} has no worktree. Create one at (esc cancels):", install=False)
+        if made is None:
+            return
     target = _target(ctx)
     if target is None:
         return
@@ -205,7 +269,7 @@ async def start_dev_server(ctx: TableContext):
             lambda text: (text.strip(), None) if text.strip() else (None, "Enter a command"),
         )
         if command is None:
-            return
+            return None
         servers.set_serve_command(target.connection, command)
         settings = servers.settings(target.connection, target.branch)
 
@@ -214,13 +278,124 @@ async def start_dev_server(ctx: TableContext):
         server = await asyncio.to_thread(servers.start, target, settings, lambda s: ctx.reload())
     except Exception as e:
         ctx.notify(f"Can't start: {e}", severity="error")
-        return
+        return None
     if server.status == dev_servers.RUNNING:
         url = dev_servers.open_url(server.url, settings.open_path)
         ctx.notify(f"{target.connection} · {target.branch} → {url}")
-    else:
-        tail = dev_servers.log_tail(server, 5).strip()
-        ctx.notify(f"{target.branch}: {server.status}\n{tail}", severity="error")
+        return server
+    tail = dev_servers.log_tail(server, 5).strip()
+    ctx.notify(f"{target.branch}: {server.status}\n{tail}", severity="error")
+    return None
+
+
+# ---- e2e runs (e2e.py does the work) ----
+
+# connection -> the extra arguments last used, offered again next time.
+_last_e2e_args: dict = {}
+
+
+def _keep_blank(text: str) -> tuple:
+    """For a prompt where blank is a real answer: wrapped in a list, so
+    it isn't mistaken for a cancel."""
+    return [text.strip()], None
+
+
+async def run_e2e(ctx: TableContext):
+    """Run the connection's e2e command in the cursor row's worktree,
+    against the row's own dev server (started first if it isn't running).
+    The command is asked for and saved the first time, like the serve
+    command; each run can add arguments (a test file, --grep ...)."""
+    provider = ctx.provider
+    connection = provider.connection_name
+    busy = e2e.active_for(connection)
+    if busy:
+        ctx.notify(f"An e2e run is already going on {busy.branch} - one at a time, since every "
+                   "branch's server shares the same backend", severity="error")
+        return
+    if ctx.row_key is None or ctx.row_key.value is None:
+        ctx.notify("No row selected", severity="error")
+        return
+    branch = ctx.row_key.value
+
+    server = None
+    try:
+        target = provider.dev_server_target(ctx.item, ctx.item_type, ctx.row_key)
+        current = provider.dev_servers.get(target.worktree_path)
+        if current and provider.dev_servers.observe(current) == dev_servers.RUNNING:
+            server = current
+    except ValueError:
+        pass  # no worktree yet: _start_server offers one
+    if server is None:
+        server = await _start_server(ctx)
+        if server is None:
+            return
+        target = provider.dev_server_target(ctx.item, ctx.item_type, ctx.row_key)
+
+    servers = provider.dev_servers
+    settings = servers.settings(connection, branch)
+    command = settings.e2e_command
+    if not command:
+        command = await ctx.prompt(
+            f"E2E command for '{connection}' (runs in the worktree; the server's url is in "
+            "$PW_BASE_URL and {url}; saved in dbman.sqlite)",
+            e2e.guess_command(getattr(provider, "root", target.worktree_path)),
+            lambda text: (text.strip(), None) if text.strip() else (None, "Enter a command"),
+        )
+        if command is None:
+            return
+        servers.set_e2e_command(connection, command)
+    answer = await ctx.prompt(
+        f"Run `{command}` on {branch} against {server.url} - extra arguments? (blank: the whole suite)",
+        _last_e2e_args.get(connection, ""), _keep_blank,
+    )
+    if answer is None:
+        return
+    extra = answer[0]
+    _last_e2e_args[connection] = extra
+    try:
+        run = e2e.start(connection, branch, target.worktree_path, command, server.url, extra)
+    except Exception as e:
+        ctx.notify(f"Can't run e2e: {e}", severity="error")
+        return
+    ctx.reload()
+    ctx.notify(f"e2e running on {branch} (show e2e log to follow it)")
+    await asyncio.to_thread(e2e.wait, run)
+    ctx.reload()
+    if run.status.startswith("passed"):
+        ctx.notify(f"{branch} e2e: {run.status}")
+    elif run.status != "stopped":
+        ctx.notify(f"{branch} e2e: {run.status}\n{e2e.result_tail(run)}", severity="error", timeout=15)
+
+
+def _e2e_run(ctx: TableContext):
+    branch = ctx.row_key.value if ctx.row_key else None
+    try:
+        path = ctx.provider.dev_server_target(ctx.item, ctx.item_type, ctx.row_key).worktree_path
+    except Exception:
+        path = None
+    run = e2e.get(path) if path else None
+    if run is None:
+        ctx.notify(f"{branch or 'This row'} has no e2e run", severity="error")
+    return run
+
+
+async def stop_e2e(ctx: TableContext):
+    run = _e2e_run(ctx)
+    if run is None:
+        return
+    if not run.active:
+        ctx.notify(f"{run.branch}'s e2e run already ended: {run.status}", severity="error")
+        return
+    await asyncio.to_thread(e2e.stop, run)
+    ctx.notify(f"Stopped {run.branch}'s e2e run")
+
+
+async def show_e2e_log(ctx: TableContext):
+    run = _e2e_run(ctx)
+    if run is None:
+        return
+    ctx.show_text(f"{run.branch} e2e · {run.status} · {run.log_path}",
+                  dev_servers.file_tail(run.log_path, 300) or "(empty)")
 
 
 def parse_port(text: str) -> tuple:

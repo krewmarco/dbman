@@ -48,6 +48,12 @@ class Column:
     # only knows its own columns, and the label matters once a table mixes
     # sources (computed columns now; cross-provider joins later).
     source: Optional[str] = None
+    # This column's values form a tree: `tree_parent` names the column that
+    # holds each row's parent (a value of this column, or empty for a root).
+    # The grid then indents each value under its parent (table_model.
+    # indent_tree) wherever the rows come in depth-first order - a display
+    # prefix only, never part of the value. GitWorkspaceProvider's branches.
+    tree_parent: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -258,10 +264,20 @@ class Provider(ABC):
     @abstractmethod
     def delete_item(self, name: str, item_type: str) -> None: ...
 
-    def delete_row(self, name: str, item_type: str, row_key: RowKey) -> None:
+    def describe_delete_row(self, name: str, item_type: str, row_key: RowKey) -> Optional[str]:
+        """The confirmation `d` shows before delete_row, for a provider
+        whose delete does more than remove a row (GitWorkspaceProvider: stop
+        a server, remove a worktree, delete branches). None: the generic
+        "Delete row ...?". Raise ValueError to refuse before asking. May do
+        I/O - the UI calls it off the UI thread."""
+        return None
+
+    def delete_row(self, name: str, item_type: str, row_key: RowKey) -> Optional[str]:
         """Delete/archive a single row, distinct from delete_item's
         table/view-level granularity. Only relevant/implemented for
-        providers with capabilities.delete_row = True."""
+        providers with capabilities.delete_row = True. May return a summary
+        of what was done, shown instead of "Row deleted". Runs off the UI
+        thread."""
         raise NotImplementedError
 
     def reorder_rows(self, name: str, item_type: str, ordered_row_keys: list) -> None:
